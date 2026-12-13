@@ -176,6 +176,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: true,
+            layout: None,
         };
         read_delimited("x.csv", data.as_bytes(), &options)
             .unwrap()

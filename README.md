@@ -1,6 +1,6 @@
 # vcat
 
-Terminal viewer for CSV, JSON, spreadsheets and Parquet: rainbow columns, per-column filters, record view, column profile and a foldable JSON tree.
+Terminal viewer for CSV, JSON, spreadsheets, Parquet and fixed-width files such as CNAB: rainbow columns, per-column filters, record view, column profile and a foldable JSON tree.
 
 ```bash
 cargo install --path .
@@ -11,6 +11,7 @@ vcat file.json
 vcat file.jsonl
 vcat file.xlsx
 vcat file.parquet
+vcat remessa.rem
 cat file.csv | vcat
 vcat file.csv > filtered.csv
 ```
@@ -20,6 +21,78 @@ The delimiter (`,` `;` tab `|`) is detected. Files that are not UTF-8 are read a
 Number columns are read as `1.234,56` or `1,234.56`; the format is detected per column from its values, and `t` switches it. A column with only ambiguous values such as `1.000` is read as `1.234,56` (one thousand). Dates are `2026-12-10` or `10/12/2026`.
 
 When standard output is piped, the interface draws on the terminal and the visible rows and columns are printed on quit.
+
+## Fixed-width files and CNAB
+
+A fixed-width file is read with a layout: a TOML file that says where each field of each kind of line is. Every kind of line becomes a record set (`Tab` goes to the next one), with amounts and dates converted, and what the layout cannot accept goes to an `issues` table.
+
+```bash
+vcat remessa.rem                      # the layout is detected
+vcat remessa.rem --layout cnab444     # or chosen by name or by path
+vcat remessa.rem --check              # prints the issues, exits with 1 when there are any
+vcat --list-layouts
+vcat old.rem --diff new.rem --set detail --key sequence
+```
+
+Three layouts are built in: `cnab240`, `cnab400` and `cnab444`. They cover only the structure that is the same for every bank (record type, batch control, sequence, trailer counts) and leave the bank-specific positions in one `content` field. Layouts with every field go in `~/.config/vcat/layouts/*.toml`; they are loaded before the built-in ones and are never part of this repository.
+
+A layout is detected when every line has its `line_length` and the first line is one of its records. Between layouts that fit, yours win over the built-in ones, then the one with more `detect` rules, then the one that reports fewer issues.
+
+```toml
+name = "acme400"
+description = "ACME collection file"
+line_length = 400
+detect = [{ start = 77, value = "999" }]      # optional: tested on the first line
+
+[[record]]
+name = "header"
+match = [{ start = 1, value = "0" }]          # a record without match takes the remaining lines
+field = [
+    { name = "record_type", start = 1, length = 1 },
+    { name = "bank", start = 77, end = 79, kind = "number", required = true },
+    { name = "generation_date", start = 95, end = 100, kind = "date", format = "DDMMYY" },
+    { name = "sequence", start = 395, end = 400, kind = "number" },
+]
+
+[[record]]
+name = "detail"
+match = [{ start = 1, value = "1" }]
+field = [
+    { name = "kind", start = 2, length = 1, values = ["A", "B"] },
+    { name = "amount", start = 127, end = 139, kind = "number", decimals = 2 },
+    { name = "sequence", start = 395, end = 400, kind = "number" },
+]
+
+[[record]]
+name = "trailer"
+match = [{ start = 1, value = "9" }]
+field = [
+    { name = "detail_count", start = 2, end = 7, kind = "number" },
+    { name = "total", start = 8, end = 20, kind = "number", decimals = 2 },
+    { name = "sequence", start = 395, end = 400, kind = "number" },
+]
+
+[[check]]
+type = "sequence"             # the field counts the lines: 1, 2, 3...
+field = "sequence"
+
+[[check]]
+type = "count"                # the field holds how many lines of these records exist
+record = "trailer"
+field = "detail_count"
+of = ["detail"]
+
+[[check]]
+type = "sum"                  # the field holds the sum of a field of these records
+record = "trailer"
+field = "total"
+of = ["detail"]
+value = "amount"
+```
+
+Positions count from 1. A field takes `length` or `end`; `kind` is `text` (default), `number` (digits only; `decimals` places the decimal point) or `date` (`DDMMYYYY`, `DDMMYY`, `YYYYMMDD`, `YYMMDD`; zeros mean no date). `required` rejects a blank field and `values` lists what is accepted. A `sequence` check takes `of` to count only some records and `reset_on` to restart at a record; `count` and `sum` take `group_by` to compare only the lines with the same value in that field, such as a batch number.
+
+Fixed-width files are read-only.
 
 ## Editing
 
@@ -66,7 +139,7 @@ vcat customers.csv --mask auto --print > shareable.csv
 vcat customers.csv --mask cpf,email
 ```
 
-`--print` writes the result without opening the interface.
+`--print` writes the result without opening the interface, and `--set` picks the record set (a sheet or a CNAB record) by name or position.
 
 ## Spreadsheets and Parquet
 
@@ -139,4 +212,4 @@ Filters stack; the status bar lists them in order.
 2. JSON and JSON Lines with the tree view, XLSX (read-only), Parquet (done)
 3. Diff by key, PII mask (done)
 4. Editing with a change journal (done)
-5. Fixed-width engine with TOML layouts loaded from `~/.config/vcat/layouts/`, CNAB validation
+5. Fixed-width engine with TOML layouts loaded from `~/.config/vcat/layouts/`, CNAB validation (done)

@@ -9,6 +9,8 @@ pub struct Document {
     pub tree: Option<Tree>,
     pub path: Option<PathBuf>,
     pub source: Option<DelimitedSource>,
+    pub notice: Option<String>,
+    pub layout: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

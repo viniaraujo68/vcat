@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::document::{Column, DelimitedSource, Document, Origin, RecordSet, Row};
 use crate::journal::Journal;
+use crate::layout::{Library, read_fixed, user_directory};
 use crate::mask::mask;
 use crate::tree::Tree;
 use crate::value::{Decimal, Kind, infer_kind};
@@ -21,6 +22,7 @@ pub const KIND_SAMPLE_ROWS: usize = 5000;
 pub struct ReadOptions {
     pub delimiter: Option<u8>,
     pub has_header: bool,
+    pub layout: Option<String>,
 }
 
 pub fn read_document(name: &str, bytes: &[u8], options: &ReadOptions) -> Result<Document> {
@@ -39,6 +41,10 @@ pub fn read_document(name: &str, bytes: &[u8], options: &ReadOptions) -> Result<
             .with_context(|| format!("failed to parse {name}"));
     }
     let lines_first = matches!(extension, "jsonl" | "ndjson");
+    if let Some(layout) = &options.layout {
+        let layout = Library::load(user_directory().as_deref()).find(layout)?;
+        return Ok(read_fixed(name, &decode(bytes), &layout));
+    }
     if lines_first || extension == "json" {
         let (value, lines) = parse_json(&decode(bytes), lines_first)
             .with_context(|| format!("failed to parse {name}"))?;
@@ -50,6 +56,17 @@ pub fn read_document(name: &str, bytes: &[u8], options: &ReadOptions) -> Result<
             && let Ok((value, lines)) = parse_json(&text, false)
         {
             return Ok(json_document(name, value, lines));
+        }
+    }
+    if options.delimiter.is_none() {
+        let library = Library::load(user_directory().as_deref());
+        let text = decode(bytes);
+        if let Some(layout) = library.detect(&text) {
+            let mut document = read_fixed(name, &text, layout);
+            if document.notice.is_none() && !library.problems.is_empty() {
+                document.notice = Some(format!("layout ignored: {}", library.problems[0]));
+            }
+            return Ok(document);
         }
     }
     read_delimited(name, bytes, options)
@@ -68,6 +85,8 @@ fn json_document(name: &str, value: Value, lines: Option<Vec<u64>>) -> Document 
         tree: Some(tree),
         path: None,
         source: None,
+        notice: None,
+        layout: None,
     }
 }
 
@@ -127,6 +146,8 @@ fn read_parquet(name: &str, bytes: &[u8]) -> Result<Document> {
         tree: None,
         path: None,
         source: None,
+        notice: None,
+        layout: None,
     })
 }
 
@@ -177,6 +198,8 @@ fn read_workbook(name: &str, bytes: &[u8], options: &ReadOptions) -> Result<Docu
         tree: None,
         path: None,
         source: None,
+        notice: None,
+        layout: None,
     })
 }
 
@@ -297,6 +320,8 @@ pub fn read_delimited(name: &str, bytes: &[u8], options: &ReadOptions) -> Result
             bom: bytes.starts_with(BOM),
             fingerprint: fingerprint(&text),
         }),
+        notice: None,
+        layout: None,
     })
 }
 
@@ -461,6 +486,7 @@ mod tests {
     const AUTO: ReadOptions = ReadOptions {
         delimiter: None,
         has_header: true,
+        layout: None,
     };
 
     #[test]
@@ -513,6 +539,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: false,
+            layout: None,
         };
         let document = read_delimited("x.csv", b"1,2\n3,4\n", &options).unwrap();
         let set = &document.sets[0];
@@ -580,9 +607,37 @@ mod tests {
         let options = ReadOptions {
             delimiter: Some(b','),
             has_header: true,
+            layout: None,
         };
         let document = read_document("stdin", b"[1]\n[2]\n", &options).unwrap();
         assert!(document.tree.is_none());
+    }
+
+    #[test]
+    fn fixed_width_files_are_detected_or_forced_by_layout() {
+        let header = format!("0{:<393}000001", "1REMESSA01COBRANCA");
+        let detail = format!("1{:<393}000002", "");
+        let trailer = format!("9{:<393}000003", "");
+        let file = format!("{header}\r\n{detail}\r\n{trailer}\r\n");
+        let document = read_document("x.rem", file.as_bytes(), &AUTO).unwrap();
+        assert_eq!(document.name, "x.rem [cnab400]");
+        assert_eq!(document.sets.len(), 3);
+        assert_eq!(document.notice, None);
+
+        let forced = ReadOptions {
+            delimiter: None,
+            has_header: true,
+            layout: Some("cnab444".to_string()),
+        };
+        let document = read_document("x.rem", file.as_bytes(), &forced).unwrap();
+        assert!(document.notice.unwrap().starts_with("cnab444: "));
+
+        let unknown = ReadOptions {
+            delimiter: None,
+            has_header: true,
+            layout: Some("nope".to_string()),
+        };
+        assert!(read_document("x.rem", file.as_bytes(), &unknown).is_err());
     }
 
     #[test]

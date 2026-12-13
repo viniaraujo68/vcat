@@ -3,6 +3,7 @@ mod diff;
 mod document;
 mod filter;
 mod journal;
+mod layout;
 mod mask;
 mod profile;
 mod reader;
@@ -26,7 +27,8 @@ use ratatui::backend::CrosstermBackend;
 use crate::app::{App, Screen};
 use crate::diff::diff_sets;
 use crate::document::Document;
-use crate::reader::{ReadOptions, read_delimited, read_document};
+use crate::layout::ISSUES_SET;
+use crate::reader::{ReadOptions, read_delimited, read_document, write_delimited};
 
 /// Terminal viewer for tabular files.
 #[derive(Parser)]
@@ -42,6 +44,22 @@ struct Arguments {
     /// Treat the first line as data instead of column names
     #[arg(long)]
     no_header: bool,
+
+    /// Fixed-width layout: a name from --list-layouts or a path to a TOML file (detected when omitted)
+    #[arg(short, long, value_name = "LAYOUT")]
+    layout: Option<String>,
+
+    /// List the fixed-width layouts that can be used
+    #[arg(long)]
+    list_layouts: bool,
+
+    /// Record set to open: a sheet, a CNAB record or "issues", by name or position
+    #[arg(long, value_name = "NAME")]
+    set: Option<String>,
+
+    /// Validate a fixed-width file: print its issues and exit with 1 when there are any
+    #[arg(long, conflicts_with_all = ["diff", "apply", "print"])]
+    check: bool,
 
     /// Compare with this file: rows are paired by key and shown as added, removed or changed
     #[arg(long, value_name = "OTHER")]
@@ -66,6 +84,9 @@ struct Arguments {
 
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
+    if arguments.list_layouts {
+        return list_layouts();
+    }
     let options = ReadOptions {
         delimiter: arguments
             .delimiter
@@ -73,6 +94,7 @@ fn main() -> Result<()> {
             .map(parse_delimiter)
             .transpose()?,
         has_header: !arguments.no_header,
+        layout: arguments.layout.clone(),
     };
     let source_path = arguments
         .path
@@ -82,13 +104,35 @@ fn main() -> Result<()> {
     let mut document = read_document(&name, &bytes, &options)?;
     document.path = source_path;
     drop(bytes);
+    if arguments.check {
+        return check(&document);
+    }
+    let chosen_set = arguments
+        .set
+        .as_deref()
+        .map(|name| pick_set(&document, name))
+        .transpose()?;
     if let Some(other) = arguments.diff {
         let (other_name, other_bytes) = read_input(Some(other))?;
         let other_document = read_document(&other_name, &other_bytes, &options)?;
-        document = diff_documents(document, other_document, arguments.key.as_deref())?;
+        let other_set = arguments
+            .set
+            .as_deref()
+            .map(|name| pick_set(&other_document, name))
+            .transpose()?;
+        document = diff_documents(
+            document,
+            chosen_set.unwrap_or(0),
+            other_document,
+            other_set.unwrap_or(0),
+            arguments.key.as_deref(),
+        )?;
     }
 
     let mut app = App::new(document);
+    if let Some(index) = chosen_set.filter(|_| app.document.sets.len() > 1) {
+        app.select_set(index);
+    }
     app.hide_unchanged();
     if let Some(request) = &arguments.mask {
         anyhow::ensure!(app.screen == Screen::Grid, "--mask needs a table");
@@ -108,11 +152,58 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn diff_documents(left: Document, right: Document, key: Option<&str>) -> Result<Document> {
+fn check(document: &Document) -> Result<()> {
+    let Some(layout) = &document.layout else {
+        bail!(
+            "--check needs a fixed-width file: no layout fits {}",
+            document.name
+        );
+    };
+    let Some(issues) = document.sets.iter().find(|set| set.name == ISSUES_SET) else {
+        eprintln!("{layout}: no issues");
+        return Ok(());
+    };
+    let columns: Vec<usize> = (0..issues.columns.len()).collect();
+    write_delimited(
+        io::stdout().lock(),
+        issues,
+        &columns,
+        &[],
+        issues.rows.iter(),
+    )?;
+    eprintln!("{layout}: {} issues", issues.rows.len());
+    std::process::exit(1);
+}
+
+fn pick_set(document: &Document, name: &str) -> Result<usize> {
+    let by_name = document.sets.iter().position(|set| set.name == name);
+    let by_position = name
+        .parse::<usize>()
+        .ok()
+        .filter(|position| (1..=document.sets.len()).contains(position))
+        .map(|position| position - 1);
+    by_name.or(by_position).with_context(|| {
+        let names: Vec<&str> = document.sets.iter().map(|set| set.name.as_str()).collect();
+        format!(
+            "{} has no record set {name}; it has: {}",
+            document.name,
+            names.join(", ")
+        )
+    })
+}
+
+fn diff_documents(
+    left: Document,
+    left_set: usize,
+    right: Document,
+    right_set: usize,
+    key: Option<&str>,
+) -> Result<Document> {
     let keys: Vec<String> = key
         .map(|key| key.split(',').map(|name| name.trim().to_string()).collect())
         .unwrap_or_default();
-    let (Some(left_set), Some(right_set)) = (left.sets.first(), right.sets.first()) else {
+    let (Some(left_set), Some(right_set)) = (left.sets.get(left_set), right.sets.get(right_set))
+    else {
         bail!("--diff needs a table on both sides");
     };
     Ok(Document {
@@ -121,6 +212,8 @@ fn diff_documents(left: Document, right: Document, key: Option<&str>) -> Result<
         tree: None,
         path: None,
         source: None,
+        notice: None,
+        layout: None,
     })
 }
 
@@ -130,12 +223,31 @@ fn apply_journal(app: &mut App, path: PathBuf) -> Result<()> {
     let options = ReadOptions {
         delimiter: Some(b','),
         has_header: true,
+        layout: None,
     };
     let journal = read_delimited(&name, &bytes, &options)?;
     let applied = app
         .apply_journal(&journal.sets[0])
         .with_context(|| format!("cannot apply {name}"))?;
     app.message = Some(format!("applied {applied} changes from {name}; S saves"));
+    Ok(())
+}
+
+fn list_layouts() -> Result<()> {
+    let directory = layout::user_directory();
+    let library = layout::Library::load(directory.as_deref());
+    for (layout, origin) in &library.layouts {
+        println!(
+            "{}\t{} characters\t{origin}\t{}",
+            layout.name, layout.line_length, layout.description
+        );
+    }
+    for problem in &library.problems {
+        eprintln!("ignored: {problem}");
+    }
+    if let Some(directory) = directory {
+        eprintln!("your layouts go in {}", directory.display());
+    }
     Ok(())
 }
 

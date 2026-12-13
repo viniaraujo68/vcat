@@ -83,6 +83,7 @@ impl App {
     pub fn new(mut document: Document) -> Self {
         let tree = document.tree.take().map(TreeView::new);
         let has_table = !document.sets.is_empty();
+        let notice = document.notice.take();
         let mut app = Self {
             document,
             screen: if has_table {
@@ -116,6 +117,7 @@ impl App {
         if has_table {
             app.open_set(0);
         }
+        app.message = notice;
         app
     }
 
@@ -163,6 +165,12 @@ impl App {
         } else {
             Cow::Borrowed(cell)
         }
+    }
+
+    pub fn select_set(&mut self, index: usize) {
+        let notice = self.message.take();
+        self.open_set(index);
+        self.message = notice;
     }
 
     pub fn request_mask(&mut self, request: &str) {
@@ -328,6 +336,7 @@ impl App {
         let options = ReadOptions {
             delimiter: Some(source.delimiter),
             has_header: source.has_header,
+            layout: None,
         };
         let mut fresh = read_delimited(&self.document.name, &bytes, &options)?;
         let mut set = fresh.sets.remove(0);
@@ -996,6 +1005,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: true,
+            layout: None,
         };
         App::new(read_delimited("x.csv", DATA, &options).unwrap())
     }
@@ -1143,6 +1153,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: Some(b';'),
             has_header: true,
+            layout: None,
         };
         let data = b"n;v\na;1.000\nb;999\nc;2.500\n";
         let mut app = App::new(read_delimited("x.csv", data, &options).unwrap());
@@ -1178,6 +1189,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: true,
+            layout: None,
         };
         App::new(crate::reader::read_document(name, data, &options).unwrap())
     }
@@ -1327,6 +1339,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: true,
+            layout: None,
         };
         let left = read_delimited("a.csv", b"id,v\n1,a\n2,b\n3,c\n", &options).unwrap();
         let right = read_delimited("b.csv", b"id,v\n1,a\n2,x\n4,d\n", &options).unwrap();
@@ -1337,6 +1350,8 @@ mod tests {
             tree: None,
             path: None,
             source: None,
+            notice: None,
+            layout: None,
         });
         app.hide_unchanged();
         assert_eq!(
@@ -1353,6 +1368,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: true,
+            layout: None,
         };
         let mut document = read_delimited("x.csv", data, &options).unwrap();
         document.path = Some(path.clone());
@@ -1501,6 +1517,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: Some(b','),
             has_header: true,
+            layout: None,
         };
         let entries = read_delimited("j.csv", &written, &options).unwrap();
         let mut fresh = super::tests::app();

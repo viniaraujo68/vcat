@@ -158,6 +158,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: true,
+            layout: None,
         };
         read_delimited("x.csv", b"id,v\n1,a\n2,b\n3,c\n", &options)
             .unwrap()

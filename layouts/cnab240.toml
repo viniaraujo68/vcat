@@ -1,0 +1,122 @@
+name = "cnab240"
+description = "Febraban CNAB 240, structure only: file and batch control fields; segment contents stay in one field"
+line_length = 240
+
+[[record]]
+name = "file_header"
+match = [{ start = 8, value = "0" }]
+field = [
+    { name = "bank", start = 1, end = 3, kind = "number", required = true },
+    { name = "batch", start = 4, end = 7, kind = "number", values = ["0000"] },
+    { name = "record_type", start = 8, end = 8 },
+    { name = "registration_type", start = 18, end = 18 },
+    { name = "registration_number", start = 19, end = 32, kind = "number" },
+    { name = "agreement", start = 33, end = 52 },
+    { name = "branch", start = 53, end = 57, kind = "number" },
+    { name = "branch_digit", start = 58, end = 58 },
+    { name = "account", start = 59, end = 70, kind = "number" },
+    { name = "account_digit", start = 71, end = 71 },
+    { name = "branch_account_digit", start = 72, end = 72 },
+    { name = "company_name", start = 73, end = 102 },
+    { name = "bank_name", start = 103, end = 132 },
+    { name = "file_code", start = 143, end = 143, values = ["1", "2"] },
+    { name = "generation_date", start = 144, end = 151, kind = "date", format = "DDMMYYYY" },
+    { name = "generation_time", start = 152, end = 157, kind = "number" },
+    { name = "file_sequence", start = 158, end = 163, kind = "number" },
+    { name = "layout_version", start = 164, end = 166, kind = "number" },
+    { name = "density", start = 167, end = 171, kind = "number" },
+    { name = "bank_reserved", start = 172, end = 191 },
+    { name = "company_reserved", start = 192, end = 211 },
+]
+
+[[record]]
+name = "batch_header"
+match = [{ start = 8, value = "1" }]
+field = [
+    { name = "bank", start = 1, end = 3, kind = "number", required = true },
+    { name = "batch", start = 4, end = 7, kind = "number", required = true },
+    { name = "record_type", start = 8, end = 8 },
+    { name = "operation", start = 9, end = 9 },
+    { name = "service", start = 10, end = 11 },
+    { name = "batch_layout_version", start = 14, end = 16, kind = "number" },
+    { name = "content", start = 17, end = 240 },
+]
+
+[[record]]
+name = "batch_initial"
+match = [{ start = 8, value = "2" }]
+field = [
+    { name = "bank", start = 1, end = 3, kind = "number", required = true },
+    { name = "batch", start = 4, end = 7, kind = "number", required = true },
+    { name = "record_type", start = 8, end = 8 },
+    { name = "content", start = 9, end = 240 },
+]
+
+[[record]]
+name = "detail"
+match = [{ start = 8, value = "3" }]
+field = [
+    { name = "bank", start = 1, end = 3, kind = "number", required = true },
+    { name = "batch", start = 4, end = 7, kind = "number", required = true },
+    { name = "record_type", start = 8, end = 8 },
+    { name = "sequence", start = 9, end = 13, kind = "number", required = true },
+    { name = "segment", start = 14, end = 14, required = true },
+    { name = "content", start = 15, end = 240 },
+]
+
+[[record]]
+name = "batch_final"
+match = [{ start = 8, value = "4" }]
+field = [
+    { name = "bank", start = 1, end = 3, kind = "number", required = true },
+    { name = "batch", start = 4, end = 7, kind = "number", required = true },
+    { name = "record_type", start = 8, end = 8 },
+    { name = "content", start = 9, end = 240 },
+]
+
+[[record]]
+name = "batch_trailer"
+match = [{ start = 8, value = "5" }]
+field = [
+    { name = "bank", start = 1, end = 3, kind = "number", required = true },
+    { name = "batch", start = 4, end = 7, kind = "number", required = true },
+    { name = "record_type", start = 8, end = 8 },
+    { name = "record_count", start = 18, end = 23, kind = "number", required = true },
+    { name = "content", start = 24, end = 240 },
+]
+
+[[record]]
+name = "file_trailer"
+match = [{ start = 8, value = "9" }]
+field = [
+    { name = "bank", start = 1, end = 3, kind = "number", required = true },
+    { name = "batch", start = 4, end = 7, kind = "number", values = ["9999"] },
+    { name = "record_type", start = 8, end = 8 },
+    { name = "batch_count", start = 18, end = 23, kind = "number", required = true },
+    { name = "record_count", start = 24, end = 29, kind = "number", required = true },
+    { name = "reconciliation_accounts", start = 30, end = 35, kind = "number" },
+]
+
+[[check]]
+type = "sequence"
+field = "sequence"
+of = ["detail"]
+reset_on = "batch_header"
+
+[[check]]
+type = "count"
+record = "batch_trailer"
+field = "record_count"
+of = ["batch_header", "batch_initial", "detail", "batch_final", "batch_trailer"]
+group_by = "batch"
+
+[[check]]
+type = "count"
+record = "file_trailer"
+field = "batch_count"
+of = ["batch_header"]
+
+[[check]]
+type = "count"
+record = "file_trailer"
+field = "record_count"

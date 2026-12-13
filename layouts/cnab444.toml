@@ -1,0 +1,42 @@
+name = "cnab444"
+description = "CNAB 444 (CNAB 400 plus the NF-e key), structure only: record type, NF-e key and sequence"
+line_length = 444
+
+[[record]]
+name = "header"
+match = [{ start = 1, value = "0" }]
+field = [
+    { name = "record_type", start = 1, end = 1 },
+    { name = "file_code", start = 2, end = 2, values = ["1", "2"] },
+    { name = "file_literal", start = 3, end = 9 },
+    { name = "service_code", start = 10, end = 11 },
+    { name = "service_literal", start = 12, end = 26 },
+    { name = "company", start = 27, end = 76 },
+    { name = "bank", start = 77, end = 79, kind = "number" },
+    { name = "bank_name", start = 80, end = 94 },
+    { name = "generation_date", start = 95, end = 100, kind = "date", format = "DDMMYY" },
+    { name = "content", start = 101, end = 438 },
+    { name = "sequence", start = 439, end = 444, kind = "number", required = true },
+]
+
+[[record]]
+name = "trailer"
+match = [{ start = 1, value = "9" }]
+field = [
+    { name = "record_type", start = 1, end = 1 },
+    { name = "content", start = 2, end = 438 },
+    { name = "sequence", start = 439, end = 444, kind = "number", required = true },
+]
+
+[[record]]
+name = "detail"
+field = [
+    { name = "record_type", start = 1, end = 1 },
+    { name = "content", start = 2, end = 394 },
+    { name = "nfe_key", start = 395, end = 438 },
+    { name = "sequence", start = 439, end = 444, kind = "number", required = true },
+]
+
+[[check]]
+type = "sequence"
+field = "sequence"

@@ -14,5 +14,7 @@ encoding_rs = "0.8.44"
 parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "flate2-rust_backend", "lz4", "brotli", "json"] }
 ratatui = "0.30"
 regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
+toml = "1.2.3"
 unicode-width = "0.2.3"

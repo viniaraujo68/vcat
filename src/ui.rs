@@ -832,6 +832,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: true,
+            layout: None,
         };
         App::new(read_delimited("x.csv", data, &options).unwrap())
     }
@@ -899,6 +900,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: true,
+            layout: None,
         };
         App::new(crate::reader::read_document("x.json", data, &options).unwrap())
     }
@@ -997,6 +999,7 @@ mod tests {
         let options = ReadOptions {
             delimiter: None,
             has_header: true,
+            layout: None,
         };
         let left = read_delimited("a.csv", b"id,v\n1,a\n2,b\n", &options).unwrap();
         let right = read_delimited("b.csv", b"id,v\n2,x\n4,d\n5,e\n", &options).unwrap();
@@ -1007,6 +1010,8 @@ mod tests {
             tree: None,
             path: None,
             source: None,
+            notice: None,
+            layout: None,
         });
         app.hide_unchanged();
         let lines = screen(&mut app, 70, 8);
