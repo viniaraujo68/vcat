@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Widget, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Mode, PromptKind, Screen};
+use crate::document::Status;
 use crate::profile::Profile;
 use crate::tree::{Content, TreeView};
 
@@ -46,6 +47,10 @@ const HELP: &[(&str, &str)] = &[
     ("u U", "undo last filter / clear filters"),
     ("s", "sort column: ascending, descending, off"),
     ("p", "column profile (Enter filters by value)"),
+    (
+        "m M",
+        "mask the column / mask every column that looks personal",
+    ),
     ("w", "write visible rows to a file"),
     ("Tab", "next record set"),
     ("v / Esc", "JSON: back to the tree"),
@@ -172,6 +177,9 @@ fn render_grid(buffer: &mut Buffer, area: Rect, app: &mut App) {
         if app.filters.iter().any(|filter| filter.column == index) {
             title.push_str(" *");
         }
+        if app.masked[index] {
+            title.push_str(" ×");
+        }
         let mut header_style = Style::new()
             .fg(color)
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
@@ -185,16 +193,28 @@ fn render_grid(buffer: &mut Buffer, area: Rect, app: &mut App) {
                 break;
             };
             let on_cursor_row = app.row_offset + line == app.row;
-            let mut style = Style::new().fg(color);
+            let mut style = match set.marks.get(row_index as usize) {
+                None => Style::new().fg(color),
+                Some(mark) => match mark.status {
+                    Status::Added => Style::new().fg(Color::Green),
+                    Status::Removed => Style::new().fg(Color::Red),
+                    Status::Changed if mark.changed.contains(&(index as u32)) => {
+                        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                    }
+                    Status::Changed | Status::Same => {
+                        Style::new().fg(color).add_modifier(Modifier::DIM)
+                    }
+                },
+            };
             if on_cursor_row {
                 style = style.bg(CURSOR_ROW_BACKGROUND);
                 if index == app.column {
                     style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
                 }
             }
-            let cell = set.rows[row_index as usize].cell(index);
+            let cell = app.shown(index, set.rows[row_index as usize].cell(index));
             let y = area.y + 1 + line as u16;
-            put(buffer, x, y, width, cell, numeric, style);
+            put(buffer, x, y, width, &cell, numeric, style);
         }
         x += width + COLUMN_GAP;
 
@@ -399,6 +419,15 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     if app.view.len() != set.rows.len() {
         spans.push(Span::raw(format!(" of {}", set.rows.len())));
     }
+    if !set.marks.is_empty() {
+        let count = |status: Status| set.marks.iter().filter(|m| m.status == status).count();
+        spans.push(Span::raw(format!(
+            "  +{} -{} ~{}",
+            count(Status::Added),
+            count(Status::Removed),
+            count(Status::Changed)
+        )));
+    }
     if let Some(column) = set.columns.get(app.column) {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
@@ -409,8 +438,13 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     }
     for filter in &app.filters {
         spans.push(Span::raw("  › "));
+        let expression = if app.masked[filter.column] {
+            "***"
+        } else {
+            filter.expression.as_str()
+        };
         spans.push(Span::styled(
-            format!("{} {}", set.columns[filter.column].name, filter.expression),
+            format!("{} {expression}", set.columns[filter.column].name),
             Style::new().fg(column_color(filter.column)),
         ));
     }
@@ -485,7 +519,8 @@ fn render_record(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
-    let detail_text = detail_text(row.cell(app.column));
+    let shown = app.shown(app.column, row.cell(app.column));
+    let detail_text = detail_text(&shown);
     let detail_limit = if detail_text.contains('\n') {
         inner.height / 2
     } else {
@@ -530,7 +565,7 @@ fn render_record(frame: &mut Frame, area: Rect, app: &App) {
             value_x,
             y,
             value_width,
-            row.cell(index),
+            &app.shown(index, row.cell(index)),
             false,
             style,
         );
@@ -576,8 +611,8 @@ fn render_profile(frame: &mut Frame, area: Rect, app: &App, profile: &Profile, s
         ),
         format!(
             "min {}   max {}",
-            profile.min.as_deref().unwrap_or("-"),
-            profile.max.as_deref().unwrap_or("-")
+            app.shown(profile.column, profile.min.as_deref().unwrap_or("-")),
+            app.shown(profile.column, profile.max.as_deref().unwrap_or("-"))
         ),
     ];
     if let (Some(sum), Some(mean)) = (profile.sum, profile.mean) {
@@ -605,7 +640,8 @@ fn render_profile(frame: &mut Frame, area: Rect, app: &App, profile: &Profile, s
         if offset + line == selected {
             style = style.add_modifier(Modifier::REVERSED);
         }
-        put(buffer, list_area.x, y, value_width, value, false, style);
+        let value = app.shown(profile.column, value);
+        put(buffer, list_area.x, y, value_width, &value, false, style);
         let mut x = list_area.x + value_width + 2;
         put(
             buffer,
@@ -865,6 +901,44 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let text = screen(&mut app, 60, 16).join("\n");
         assert!(text.contains("  \"a\","));
+    }
+
+    #[test]
+    fn masked_column_hides_values_everywhere_on_screen() {
+        let mut app = app(b"cpf,amount\n529.982.247-25,10\n");
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Char('='));
+        let lines = screen(&mut app, 60, 6);
+        assert!(lines[0].starts_with("   cpf * ×"));
+        assert!(lines[1].starts_with(" 2 ***.***.***-25 "));
+        assert!(lines[4].contains("› cpf ***"));
+        press(&mut app, KeyCode::Enter);
+        assert!(!screen(&mut app, 60, 12).join("\n").contains("529"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('p'));
+        assert!(!screen(&mut app, 60, 12).join("\n").contains("529"));
+    }
+
+    #[test]
+    fn diff_status_counts_each_kind_of_change() {
+        let options = ReadOptions {
+            delimiter: None,
+            has_header: true,
+        };
+        let left = read_delimited("a.csv", b"id,v\n1,a\n2,b\n", &options).unwrap();
+        let right = read_delimited("b.csv", b"id,v\n2,x\n4,d\n5,e\n", &options).unwrap();
+        let set = crate::diff::diff_sets(&left.sets[0], &right.sets[0], &[]).unwrap();
+        let mut app = App::new(crate::document::Document {
+            name: "a ↔ b".to_string(),
+            sets: vec![set],
+            tree: None,
+        });
+        app.hide_unchanged();
+        let lines = screen(&mut app, 70, 8);
+        assert_eq!(lines[1], " 2 removed      1  a");
+        assert_eq!(lines[2], " 3 changed      2  b → x");
+        assert!(lines[6].contains("+2 -1 ~1"));
+        assert!(lines[6].contains("› change !=same"));
     }
 
     #[test]

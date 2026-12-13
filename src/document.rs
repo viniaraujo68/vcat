@@ -12,6 +12,31 @@ pub struct RecordSet {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
     pub delimiter: u8,
+    pub marks: Vec<RowMark>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Same,
+    Changed,
+    Added,
+    Removed,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Same => "same",
+            Status::Changed => "changed",
+            Status::Added => "added",
+            Status::Removed => "removed",
+        }
+    }
+}
+
+pub struct RowMark {
+    pub status: Status,
+    pub changed: Box<[u32]>,
 }
 
 pub struct Column {

@@ -1,6 +1,8 @@
 mod app;
+mod diff;
 mod document;
 mod filter;
+mod mask;
 mod profile;
 mod reader;
 mod tree;
@@ -20,7 +22,9 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::app::App;
+use crate::app::{App, Screen};
+use crate::diff::diff_sets;
+use crate::document::Document;
 use crate::reader::{ReadOptions, read_document};
 
 /// Terminal viewer for tabular files.
@@ -37,6 +41,22 @@ struct Arguments {
     /// Treat the first line as data instead of column names
     #[arg(long)]
     no_header: bool,
+
+    /// Compare with this file: rows are paired by key and shown as added, removed or changed
+    #[arg(long, value_name = "OTHER")]
+    diff: Option<PathBuf>,
+
+    /// Key columns for --diff, separated by commas (default: the first column)
+    #[arg(long, value_name = "COLUMNS", requires = "diff")]
+    key: Option<String>,
+
+    /// Mask columns: "auto" for the ones that look personal, or names separated by commas
+    #[arg(long, value_name = "COLUMNS")]
+    mask: Option<String>,
+
+    /// Write the result to standard output without opening the interface
+    #[arg(long)]
+    print: bool,
 }
 
 fn main() -> Result<()> {
@@ -50,16 +70,43 @@ fn main() -> Result<()> {
         has_header: !arguments.no_header,
     };
     let (name, bytes) = read_input(arguments.path)?;
-    let document = read_document(&name, &bytes, &options)?;
+    let mut document = read_document(&name, &bytes, &options)?;
     drop(bytes);
+    if let Some(other) = arguments.diff {
+        let (other_name, other_bytes) = read_input(Some(other))?;
+        let other_document = read_document(&other_name, &other_bytes, &options)?;
+        document = diff_documents(document, other_document, arguments.key.as_deref())?;
+    }
 
     let mut app = App::new(document);
+    app.hide_unchanged();
+    if let Some(request) = &arguments.mask {
+        anyhow::ensure!(app.screen == Screen::Grid, "--mask needs a table");
+        app.request_mask(request);
+    }
+    if arguments.print {
+        return app.write_output(io::stdout().lock());
+    }
     run(&mut app)?;
 
     if !io::stdout().is_terminal() {
         app.write_output(io::stdout().lock())?;
     }
     Ok(())
+}
+
+fn diff_documents(left: Document, right: Document, key: Option<&str>) -> Result<Document> {
+    let keys: Vec<String> = key
+        .map(|key| key.split(',').map(|name| name.trim().to_string()).collect())
+        .unwrap_or_default();
+    let (Some(left_set), Some(right_set)) = (left.sets.first(), right.sets.first()) else {
+        bail!("--diff needs a table on both sides");
+    };
+    Ok(Document {
+        name: format!("{} ↔ {}", left.name, right.name),
+        sets: vec![diff_sets(left_set, right_set, &keys)?],
+        tree: None,
+    })
 }
 
 fn parse_delimiter(raw: &str) -> Result<u8> {

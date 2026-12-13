@@ -7,6 +7,7 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 use serde_json::Value;
 
 use crate::document::{Column, Document, Origin, RecordSet, Row};
+use crate::mask::mask;
 use crate::tree::Tree;
 use crate::value::{Decimal, Kind, infer_kind};
 
@@ -109,6 +110,7 @@ fn read_parquet(name: &str, bytes: &[u8]) -> Result<Document> {
             columns,
             rows: Vec::new(),
             delimiter: b',',
+            marks: Vec::new(),
         }
     } else {
         Tree::new(Value::Array(values), None).record_set(0)
@@ -158,6 +160,7 @@ fn read_workbook(name: &str, bytes: &[u8], options: &ReadOptions) -> Result<Docu
             columns: infer_columns(names, &numeric, &rows),
             rows,
             delimiter: b',',
+            marks: Vec::new(),
         });
     }
     anyhow::ensure!(!sets.is_empty(), "the workbook has no sheet with data");
@@ -263,6 +266,7 @@ pub fn read_delimited(name: &str, bytes: &[u8], options: &ReadOptions) -> Result
             columns,
             rows,
             delimiter,
+            marks: Vec::new(),
         }],
         tree: None,
     })
@@ -318,6 +322,7 @@ pub fn write_delimited<'a>(
     output: impl std::io::Write,
     set: &'a RecordSet,
     columns: &[usize],
+    masked: &[bool],
     rows: impl Iterator<Item = &'a Row>,
 ) -> Result<()> {
     let mut writer = csv::WriterBuilder::new()
@@ -329,7 +334,15 @@ pub fn write_delimited<'a>(
             .map(|&index| set.columns[index].name.as_str()),
     )?;
     for row in rows {
-        writer.write_record(columns.iter().map(|&index| row.cell(index)))?;
+        writer.write_record(columns.iter().map(|&index| {
+            let cell = row.cell(index);
+            if masked.get(index) == Some(&true) {
+                Cow::Owned(mask(cell))
+            } else {
+                Cow::Borrowed(cell)
+            }
+            .into_owned()
+        }))?;
     }
     writer.flush()?;
     Ok(())
@@ -540,7 +553,7 @@ mod tests {
         let document = read_delimited("x.csv", b"a;b\n1;x y\n2;\"p;q\"\n", &AUTO).unwrap();
         let set = &document.sets[0];
         let mut output = Vec::new();
-        write_delimited(&mut output, set, &[1, 0], set.rows.iter().skip(1)).unwrap();
+        write_delimited(&mut output, set, &[1, 0], &[], set.rows.iter().skip(1)).unwrap();
         assert_eq!(String::from_utf8(output).unwrap(), "b;a\n\"p;q\";2\n");
     }
 }

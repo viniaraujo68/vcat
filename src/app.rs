@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
@@ -7,6 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::document::{Document, RecordSet, Row};
 use crate::filter::Filter;
+use crate::mask::{looks_sensitive, mask};
 use crate::profile::Profile;
 use crate::reader::write_delimited;
 use crate::tree::TreeView;
@@ -58,6 +60,8 @@ pub struct App {
     pub row: usize,
     pub column: usize,
     pub layout: Vec<usize>,
+    pub masked: Vec<bool>,
+    pub mask_request: Option<String>,
     pub frozen: usize,
     pub row_offset: usize,
     pub column_offset: usize,
@@ -89,6 +93,8 @@ impl App {
             row: 0,
             column: 0,
             layout: Vec::new(),
+            masked: Vec::new(),
+            mask_request: None,
             frozen: 0,
             row_offset: 0,
             column_offset: 0,
@@ -112,7 +118,13 @@ impl App {
                 }
                 Ok(())
             }
-            _ => write_delimited(output, self.set(), &self.layout, self.view_rows()),
+            _ => write_delimited(
+                output,
+                self.set(),
+                &self.layout,
+                &self.masked,
+                self.view_rows(),
+            ),
         }
     }
 
@@ -134,6 +146,72 @@ impl App {
         self.current_row()
             .map(|row| row.cell(self.column))
             .unwrap_or("")
+    }
+
+    pub fn shown<'a>(&self, column: usize, cell: &'a str) -> Cow<'a, str> {
+        if self.masked.get(column) == Some(&true) {
+            Cow::Owned(mask(cell))
+        } else {
+            Cow::Borrowed(cell)
+        }
+    }
+
+    pub fn request_mask(&mut self, request: &str) {
+        self.mask_request = Some(request.to_string());
+        self.apply_mask_request();
+    }
+
+    pub fn hide_unchanged(&mut self) {
+        if self.document.sets.is_empty() || self.set().marks.is_empty() {
+            return;
+        }
+        self.push_filter(Filter::not_equals(0, "same"));
+        if self.view.is_empty() {
+            self.message = Some("no differences".to_string());
+        }
+    }
+
+    fn apply_mask_request(&mut self) {
+        let Some(request) = self.mask_request.clone() else {
+            return;
+        };
+        if request.trim() == "auto" {
+            self.mask_sensitive_columns();
+            return;
+        }
+        let mut unknown = Vec::new();
+        for name in request.split(',').map(str::trim) {
+            match self.set().columns.iter().position(|c| c.name == name) {
+                Some(column) => self.masked[column] = true,
+                None => unknown.push(name),
+            }
+        }
+        if !unknown.is_empty() {
+            self.message = Some(format!("no column named {}", unknown.join(", ")));
+        }
+    }
+
+    fn mask_sensitive_columns(&mut self) {
+        let set = &self.document.sets[self.set_index];
+        let mut found = Vec::new();
+        for (index, column) in set.columns.iter().enumerate() {
+            let values = set.rows.iter().map(|row| row.cell(index));
+            if looks_sensitive(&column.name, values) {
+                self.masked[index] = true;
+                found.push(column.name.as_str());
+            }
+        }
+        self.message = Some(if found.is_empty() {
+            "no sensitive column found".to_string()
+        } else {
+            format!("masked {}", found.join(", "))
+        });
+    }
+
+    fn toggle_mask(&mut self) {
+        if let Some(masked) = self.masked.get_mut(self.column) {
+            *masked = !*masked;
+        }
     }
 
     pub fn position(&self) -> usize {
@@ -271,6 +349,8 @@ impl App {
             KeyCode::Char('+') => self.show_all_columns(),
             KeyCode::Char('f') => self.toggle_freeze(),
             KeyCode::Char('t') => self.cycle_kind(),
+            KeyCode::Char('m') => self.toggle_mask(),
+            KeyCode::Char('M') => self.mask_sensitive_columns(),
             KeyCode::Char('c') => {
                 self.mode = Mode::Columns {
                     input: String::new(),
@@ -548,11 +628,13 @@ impl App {
         self.row = 0;
         self.column = 0;
         self.layout = (0..self.set().columns.len()).collect();
+        self.masked = vec![false; self.set().columns.len()];
         self.frozen = 0;
         self.row_offset = 0;
         self.column_offset = 0;
         self.widths = column_widths(self.set());
         self.refresh_view();
+        self.apply_mask_request();
     }
 
     fn push_filter(&mut self, filter: Filter) {
@@ -955,6 +1037,67 @@ mod tests {
         assert_eq!(app.screen, Screen::Grid);
         press(&mut app, "/>5\n");
         assert_eq!(app.view.len(), 1);
+    }
+
+    const PEOPLE: &[u8] = b"id,cpf,contact,amount\n1,529.982.247-25,ana@example.com,10\n2,111.444.777-35,bia@example.com,20\n";
+
+    #[test]
+    fn mask_toggles_on_the_cursor_column_and_reaches_the_output() {
+        let mut app = json_app("x.csv", PEOPLE);
+        press(&mut app, "lm");
+        assert_eq!(app.masked, [false, true, false, false]);
+        assert_eq!(app.shown(1, "529.982.247-25"), "***.***.***-25");
+        assert_eq!(
+            output(&app).lines().nth(1).unwrap(),
+            "1,***.***.***-25,ana@example.com,10"
+        );
+        press(&mut app, "m");
+        assert_eq!(app.masked, [false; 4]);
+    }
+
+    #[test]
+    fn auto_mask_finds_columns_by_name_and_by_content() {
+        let mut app = json_app("x.csv", PEOPLE);
+        press(&mut app, "M");
+        assert_eq!(app.masked, [false, true, true, false]);
+        assert_eq!(app.message.as_deref(), Some("masked cpf, contact"));
+        assert_eq!(
+            output(&app).lines().nth(2).unwrap(),
+            "2,***.***.***-35,b***@example.com,20"
+        );
+    }
+
+    #[test]
+    fn mask_request_takes_names_and_reports_unknown_ones() {
+        let mut app = json_app("x.csv", PEOPLE);
+        app.request_mask("amount, nope");
+        assert_eq!(app.masked, [false, false, false, true]);
+        assert_eq!(app.message.as_deref(), Some("no column named nope"));
+        app.request_mask("auto");
+        assert_eq!(app.masked, [false, true, true, true]);
+    }
+
+    #[test]
+    fn diff_opens_showing_only_the_differences() {
+        let options = ReadOptions {
+            delimiter: None,
+            has_header: true,
+        };
+        let left = read_delimited("a.csv", b"id,v\n1,a\n2,b\n3,c\n", &options).unwrap();
+        let right = read_delimited("b.csv", b"id,v\n1,a\n2,x\n4,d\n", &options).unwrap();
+        let set = crate::diff::diff_sets(&left.sets[0], &right.sets[0], &[]).unwrap();
+        let mut app = App::new(Document {
+            name: "a ↔ b".to_string(),
+            sets: vec![set],
+            tree: None,
+        });
+        app.hide_unchanged();
+        assert_eq!(
+            output(&app),
+            "change,id,v\nchanged,2,b → x\nremoved,3,c\nadded,4,d\n"
+        );
+        press(&mut app, "u");
+        assert_eq!(app.view.len(), 4);
     }
 
     #[test]

@@ -21,6 +21,30 @@ Number columns are read as `1.234,56` or `1,234.56`; the format is detected per 
 
 When standard output is piped, the interface draws on the terminal and the visible rows and columns are printed on quit.
 
+## Diff by key
+
+```bash
+vcat old.csv --diff new.xlsx --key id
+vcat old.csv --diff new.csv --key bank,account --print > changes.csv
+```
+
+Rows of the two files are paired by the key columns (the first column when `--key` is omitted) and columns are paired by name, so the files can have different formats and column orders. The result is one table with a `change` column: `added`, `removed`, `changed` or `same`. A changed cell shows `old → new`. Numbers written differently (`1.000,50` and `1000.5`) count as the same value.
+
+It opens with the unchanged rows filtered out; `u` brings them back. When a file has several record sets, the first one is compared.
+
+## Masking personal data
+
+`m` masks the column under the cursor and `M` masks every column that looks personal, by its name (`cpf`, `email`, `name`, `phone`, ...) or by its values (valid CPF/CNPJ numbers, e-mail addresses). A masked value keeps its shape and its last two characters: `***.***.***-25`.
+
+The mask reaches everything that leaves the program: the screen, `w` and the pipe. Filters still compare the real values.
+
+```bash
+vcat customers.csv --mask auto --print > shareable.csv
+vcat customers.csv --mask cpf,email
+```
+
+`--print` writes the result without opening the interface.
+
 ## Spreadsheets and Parquet
 
 `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods` open read-only, one record set per sheet with data; `Tab` goes to the next sheet. Formulas show their cached result.
@@ -69,6 +93,7 @@ Both are written as CSV.
 | `u` `U` | undo last filter / clear filters |
 | `s` | sort the column: ascending, descending, off |
 | `p` | column profile; `Enter` filters by the selected value |
+| `m` `M` | mask the column / mask every column that looks personal |
 | `w` | write the visible rows and columns to a file |
 | `?` | help |
 | `q` | quit |
@@ -89,6 +114,6 @@ Filters stack; the status bar lists them in order.
 
 1. Grid, CSV/TSV, record view, column filter, column profile, pipe mode (done)
 2. JSON and JSON Lines with the tree view, XLSX (read-only), Parquet (done)
-3. Diff by key, PII mask
+3. Diff by key, PII mask (done)
 4. Editing with a change journal
 5. Fixed-width engine with TOML layouts loaded from `~/.config/vcat/layouts/`, CNAB validation

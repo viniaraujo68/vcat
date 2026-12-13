@@ -296,6 +296,7 @@ impl Tree {
             columns,
             rows,
             delimiter: b',',
+            marks: Vec::new(),
         }
     }
 
