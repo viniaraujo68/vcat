@@ -1,6 +1,6 @@
 # vcat
 
-Terminal viewer for CSV and JSON: rainbow columns, per-column filters, record view, column profile and a foldable JSON tree.
+Terminal viewer for CSV, JSON, spreadsheets and Parquet: rainbow columns, per-column filters, record view, column profile and a foldable JSON tree.
 
 ```bash
 cargo install --path .
@@ -9,6 +9,8 @@ vcat file.csv
 vcat file.txt -d tab
 vcat file.json
 vcat file.jsonl
+vcat file.xlsx
+vcat file.parquet
 cat file.csv | vcat
 vcat file.csv > filtered.csv
 ```
@@ -18,6 +20,14 @@ The delimiter (`,` `;` tab `|`) is detected. Files that are not UTF-8 are read a
 Number columns are read as `1.234,56` or `1,234.56`; the format is detected per column from its values, and `t` switches it. A column with only ambiguous values such as `1.000` is read as `1.234,56` (one thousand). Dates are `2026-12-10` or `10/12/2026`.
 
 When standard output is piped, the interface draws on the terminal and the visible rows and columns are printed on quit.
+
+## Spreadsheets and Parquet
+
+`.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods` open read-only, one record set per sheet with data; `Tab` goes to the next sheet. Formulas show their cached result.
+
+`.parquet` opens as one table. Nested groups become path columns and lists stay as JSON text, as in JSON.
+
+Both are written as CSV.
 
 ## JSON
 
@@ -78,7 +88,7 @@ Filters stack; the status bar lists them in order.
 ## Roadmap
 
 1. Grid, CSV/TSV, record view, column filter, column profile, pipe mode (done)
-2. JSON and JSON Lines with the tree view (done), XLSX (read-only), Parquet
+2. JSON and JSON Lines with the tree view, XLSX (read-only), Parquet (done)
 3. Diff by key, PII mask
 4. Editing with a change journal
 5. Fixed-width engine with TOML layouts loaded from `~/.config/vcat/layouts/`, CNAB validation

@@ -4,9 +4,8 @@ use std::collections::HashMap;
 use serde_json::{Map, Number, Value};
 use unicode_width::UnicodeWidthStr;
 
-use crate::document::{Column, Origin, RecordSet, Row};
-use crate::reader::KIND_SAMPLE_ROWS;
-use crate::value::{Decimal, Kind, infer_kind};
+use crate::document::{Origin, RecordSet, Row};
+use crate::reader::infer_columns;
 
 const MAX_LABEL_WIDTH: usize = 32;
 const MATCHES: u8 = 1;
@@ -233,21 +232,38 @@ impl Tree {
         let mut only_numbers: Vec<bool> = Vec::new();
         let mut records: Vec<Vec<(usize, String)>> = Vec::new();
 
+        let mut null_paths: Vec<String> = Vec::new();
+
         for element in self.children(index) {
             let mut cells = Vec::new();
             self.flatten(element, "", &mut |path, node| {
+                let content = &self.nodes[node].content;
+                if matches!(content, Content::Null) {
+                    if !positions.contains_key(path) && !null_paths.iter().any(|seen| seen == path)
+                    {
+                        null_paths.push(path.to_string());
+                    }
+                    return;
+                }
                 let position = *positions.entry(path.to_string()).or_insert_with(|| {
                     names.push(path.to_string());
                     only_numbers.push(true);
                     names.len() - 1
                 });
-                let content = &self.nodes[node].content;
-                if !matches!(content, Content::Number(_) | Content::Null) {
+                if !matches!(content, Content::Number(_)) {
                     only_numbers[position] = false;
                 }
                 cells.push((position, self.cell_text(node)));
             });
             records.push(cells);
+        }
+        for path in null_paths {
+            let nested = format!("{path}.");
+            if !positions.contains_key(&path) && !names.iter().any(|name| name.starts_with(&nested))
+            {
+                names.push(path);
+                only_numbers.push(false);
+            }
         }
 
         let lines = self.root_lines.as_deref().filter(|_| index == 0);
@@ -273,22 +289,7 @@ impl Tree {
             })
             .collect();
 
-        let columns = names
-            .into_iter()
-            .enumerate()
-            .map(|(position, name)| {
-                let kind = if only_numbers[position] {
-                    Kind::Number(Decimal::Dot)
-                } else {
-                    infer_kind(
-                        rows.iter()
-                            .take(KIND_SAMPLE_ROWS)
-                            .map(|row| row.cell(position)),
-                    )
-                };
-                Column { name, kind }
-            })
-            .collect();
+        let columns = infer_columns(names, &only_numbers, &rows);
 
         RecordSet {
             name: self.path(index),
@@ -526,6 +527,7 @@ impl TreeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::{Decimal, Kind};
 
     fn tree(text: &str) -> Tree {
         Tree::new(serde_json::from_str(text).unwrap(), None)
@@ -605,7 +607,7 @@ mod tests {
         let tree = tree(
             r#"[
                 {"name": "Ana", "address": {"city": "Rio", "geo": {"lat": 1.5}}, "tags": ["a", "b"], "amount": 1.500},
-                {"name": "Bia", "amount": 20, "address": {"city": null}, "extra": {}}
+                {"name": "Bia", "amount": 20, "address": null, "extra": {}, "gone": null}
             ]"#,
         );
         let set = tree.record_set(0);
@@ -622,7 +624,8 @@ mod tests {
                 "address.geo.lat",
                 "tags",
                 "amount",
-                "extra"
+                "extra",
+                "gone"
             ]
         );
         assert_eq!(set.name, ".");
