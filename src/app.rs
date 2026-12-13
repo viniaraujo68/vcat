@@ -2,15 +2,16 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthStr;
 
 use crate::document::{Document, RecordSet, Row};
 use crate::filter::Filter;
+use crate::journal::{Action, Journal};
 use crate::mask::{looks_sensitive, mask};
 use crate::profile::Profile;
-use crate::reader::write_delimited;
+use crate::reader::{ReadOptions, read_delimited, save_delimited, write_delimited};
 use crate::tree::TreeView;
 use crate::value::compare;
 
@@ -24,6 +25,7 @@ pub enum Mode {
     Profile { profile: Profile, selected: usize },
     Prompt { kind: PromptKind, input: String },
     Columns { input: String, selected: usize },
+    Journal { selected: usize },
     Value,
     Help,
 }
@@ -39,6 +41,9 @@ pub enum PromptKind {
     Filter,
     Export,
     Search,
+    Edit,
+    Save,
+    JournalExport,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +58,8 @@ pub struct App {
     pub tree: Option<TreeView>,
     pub table_node: Option<usize>,
     pub clipboard: Option<String>,
+    pub journal: Journal,
+    quit_armed: bool,
     pub set_index: usize,
     pub filters: Vec<Filter>,
     pub sort: Option<Sort>,
@@ -86,6 +93,8 @@ impl App {
             table_node: tree.as_ref().filter(|_| has_table).map(|_| 0),
             tree,
             clipboard: None,
+            journal: Journal::default(),
+            quit_armed: false,
             set_index: 0,
             filters: Vec::new(),
             sort: None,
@@ -233,8 +242,202 @@ impl App {
         matches.into_iter().map(|(_, index)| index).collect()
     }
 
+    pub fn apply_journal(&mut self, entries: &RecordSet) -> Result<usize> {
+        let field = |name: &str| {
+            entries
+                .columns
+                .iter()
+                .position(|column| column.name == name)
+                .with_context(|| format!("the journal has no {name} column"))
+        };
+        let (action, line, column, before, after) = (
+            field("action")?,
+            field("line")?,
+            field("column")?,
+            field("before")?,
+            field("after")?,
+        );
+        let set = &mut self.document.sets[self.set_index];
+        for entry in &entries.rows {
+            let number = entry.cell(line);
+            let row = set
+                .rows
+                .iter()
+                .position(|row| row.origin.line.to_string() == number)
+                .with_context(|| format!("the file has no line {number}"))?
+                as u32;
+            match entry.cell(action) {
+                "delete" => self.journal.delete(row),
+                "edit" => {
+                    let name = entry.cell(column);
+                    let target = set
+                        .columns
+                        .iter()
+                        .position(|candidate| candidate.name == name)
+                        .with_context(|| format!("the file has no column {name}"))?;
+                    let found = set.rows[row as usize].cell(target);
+                    if found != entry.cell(before) {
+                        bail!(
+                            "line {number}, column {name}: expected {:?}, found {found:?}",
+                            entry.cell(before)
+                        );
+                    }
+                    self.journal.edit(set, row, target, entry.cell(after));
+                }
+                other => bail!("unknown journal action {other:?}"),
+            }
+        }
+        self.refresh_view();
+        Ok(entries.rows.len())
+    }
+
+    fn write_journal(&self, path: &str) -> Result<()> {
+        let set = self.set();
+        let file = File::create(path).with_context(|| format!("cannot write {path}"))?;
+        let mut writer = csv::Writer::from_writer(BufWriter::new(file));
+        writer.write_record(["action", "line", "column", "before", "after"])?;
+        for entry in self.journal.entries(set) {
+            let line = entry.line.to_string();
+            match &entry.action {
+                Action::Edit {
+                    column,
+                    before,
+                    after,
+                } => writer.write_record([
+                    "edit",
+                    &line,
+                    &set.columns[*column].name,
+                    before,
+                    after,
+                ])?,
+                Action::Delete => writer.write_record(["delete", &line, "", "", ""])?,
+            }
+        }
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<String> {
+        let (Some(path), Some(source)) = (self.document.path.clone(), self.document.source) else {
+            bail!("only a delimited file opened from a path can be saved; use w to write a copy");
+        };
+        save_delimited(&path, &source, self.set(), &self.journal)?;
+        let count = self.journal.len();
+
+        let bytes = std::fs::read(&path)?;
+        let options = ReadOptions {
+            delimiter: Some(source.delimiter),
+            has_header: source.has_header,
+        };
+        let mut fresh = read_delimited(&self.document.name, &bytes, &options)?;
+        let mut set = fresh.sets.remove(0);
+        for (column, previous) in set.columns.iter_mut().zip(&self.set().columns) {
+            column.kind = previous.kind;
+        }
+        self.document.sets[self.set_index] = set;
+        self.document.source = fresh.source;
+        self.journal.clear();
+        self.widths = column_widths(self.set());
+        self.refresh_view();
+        Ok(format!("saved {count} changes to {}", path.display()))
+    }
+
+    fn start_edit(&mut self) {
+        if self.current_row().is_none() {
+            return;
+        }
+        if !self.set().marks.is_empty() {
+            self.message = Some("a diff cannot be edited".to_string());
+        } else if self.masked[self.column] {
+            self.message = Some("unmask the column (m) before editing it".to_string());
+        } else {
+            self.mode = Mode::Prompt {
+                kind: PromptKind::Edit,
+                input: self.current_cell().to_string(),
+            };
+        }
+    }
+
+    fn delete_row(&mut self) {
+        if !self.set().marks.is_empty() {
+            self.message = Some("a diff cannot be edited".to_string());
+            return;
+        }
+        if let Some(&row) = self.view.get(self.row) {
+            self.journal.delete(row);
+            self.refresh_view();
+        }
+    }
+
+    fn undo_change(&mut self) {
+        let set = &mut self.document.sets[self.set_index];
+        match self.journal.undo(set) {
+            Some(row) => {
+                self.refresh_view();
+                if let Some(position) = self.view.iter().position(|&index| index == row) {
+                    self.row = position;
+                }
+            }
+            None => self.message = Some("nothing to undo".to_string()),
+        }
+    }
+
+    fn request_quit(&mut self) {
+        if self.journal.is_empty() || self.quit_armed {
+            self.should_quit = true;
+        } else {
+            self.quit_armed = true;
+            self.message = Some(format!(
+                "{} unsaved changes: S saves, q again quits without saving",
+                self.journal.len()
+            ));
+        }
+    }
+
+    fn handle_journal_key(&mut self, key: KeyEvent) {
+        let entries = self.journal.entries(self.set());
+        let Mode::Journal { selected } = &mut self.mode else {
+            return;
+        };
+        let last = entries.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('J') => self.mode = Mode::Normal,
+            KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+            KeyCode::Char('w') => self.open_prompt(PromptKind::JournalExport),
+            KeyCode::Char('x') | KeyCode::Backspace | KeyCode::Delete => {
+                let Some(entry) = entries.get(*selected) else {
+                    return;
+                };
+                *selected = selected.saturating_sub(usize::from(*selected == last));
+                let set = &mut self.document.sets[self.set_index];
+                self.journal.revert(set, entry);
+                if self.journal.is_empty() {
+                    self.mode = Mode::Normal;
+                }
+                self.refresh_view();
+            }
+            KeyCode::Enter => {
+                let Some(entry) = entries.get(*selected) else {
+                    return;
+                };
+                self.mode = Mode::Normal;
+                if let Some(position) = self.view.iter().position(|&index| index == entry.row) {
+                    self.row = position;
+                }
+                if let Action::Edit { column, .. } = entry.action {
+                    self.jump_to_column(column);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.message = None;
+        if key.code != KeyCode::Char('q') {
+            self.quit_armed = false;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
@@ -248,6 +451,7 @@ impl App {
             Mode::Profile { .. } => self.handle_profile_key(key),
             Mode::Prompt { .. } => self.handle_prompt_key(key),
             Mode::Columns { .. } => self.handle_columns_key(key),
+            Mode::Journal { .. } => self.handle_journal_key(key),
             Mode::Value | Mode::Help => self.mode = Mode::Normal,
         }
     }
@@ -260,7 +464,7 @@ impl App {
             return;
         };
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('d') if control => view.move_cursor(half_page),
             KeyCode::Char('u') if control => view.move_cursor(-half_page),
             KeyCode::Down | KeyCode::Char('j') => view.move_cursor(1),
@@ -317,6 +521,11 @@ impl App {
         let Some(view) = &self.tree else {
             return;
         };
+        if self.table_node != Some(node) && !self.journal.is_empty() {
+            self.message =
+                Some("save or undo the changes before opening another table".to_string());
+            return;
+        }
         if self.table_node != Some(node) {
             self.document.sets = vec![view.tree.record_set(node)];
             self.table_node = Some(node);
@@ -330,7 +539,18 @@ impl App {
         let half_page = (self.page_height / 2).max(1) as isize;
         let page = self.page_height.max(1) as isize;
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Char('e') => self.start_edit(),
+            KeyCode::Char('D') => self.delete_row(),
+            KeyCode::Char('z') => self.undo_change(),
+            KeyCode::Char('J') if self.journal.is_empty() => {
+                self.message = Some("no changes yet: e edits a cell, D deletes a row".to_string())
+            }
+            KeyCode::Char('J') => self.mode = Mode::Journal { selected: 0 },
+            KeyCode::Char('S') if self.journal.is_empty() => {
+                self.message = Some("nothing to save".to_string())
+            }
+            KeyCode::Char('S') => self.open_prompt(PromptKind::Save),
             KeyCode::Char('d') if control => self.move_row(half_page),
             KeyCode::Char('u') if control => self.move_row(-half_page),
             KeyCode::Down | KeyCode::Char('j') => self.move_row(1),
@@ -381,7 +601,9 @@ impl App {
             KeyCode::Char('p') => self.open_profile(),
             KeyCode::Tab => {
                 let next = (self.set_index + 1) % self.document.sets.len();
-                if next != self.set_index {
+                if next != self.set_index && !self.journal.is_empty() {
+                    self.message = Some("save or undo the changes before leaving".to_string());
+                } else if next != self.set_index {
                     self.open_set(next);
                 }
             }
@@ -567,11 +789,33 @@ impl App {
             }
             return;
         }
+        if kind == PromptKind::Edit {
+            if let Some(&row) = self.view.get(self.row) {
+                let set = &mut self.document.sets[self.set_index];
+                self.journal.edit(set, row, self.column, input);
+                self.refresh_view();
+            }
+            return;
+        }
         if input.trim().is_empty() {
             return;
         }
         match kind {
-            PromptKind::Search => {}
+            PromptKind::Search | PromptKind::Edit => {}
+            PromptKind::Save => {
+                if input.trim().eq_ignore_ascii_case("y") {
+                    self.message = Some(match self.save() {
+                        Ok(saved) => saved,
+                        Err(error) => format!("{error:#}"),
+                    });
+                }
+            }
+            PromptKind::JournalExport => {
+                self.message = Some(match self.write_journal(input.trim()) {
+                    Ok(()) => format!("wrote {} changes to {}", self.journal.len(), input.trim()),
+                    Err(error) => format!("{error:#}"),
+                });
+            }
             PromptKind::Filter => match self.parse_filter(input) {
                 Ok(filter) => self.push_filter(filter),
                 Err(error) => self.message = Some(format!("{error:#}")),
@@ -661,6 +905,7 @@ impl App {
         let anchor = self.view.get(self.row).copied();
         let set = &self.document.sets[self.set_index];
         let mut view: Vec<u32> = (0..set.rows.len() as u32)
+            .filter(|&index| !self.journal.is_deleted(index))
             .filter(|&index| {
                 let row = &set.rows[index as usize];
                 self.filters
@@ -683,7 +928,7 @@ impl App {
         }
         self.row = anchor
             .and_then(|anchor| view.iter().position(|&index| index == anchor))
-            .unwrap_or(0);
+            .unwrap_or(self.row.min(view.len().saturating_sub(1)));
         self.view = view;
     }
 
@@ -1090,6 +1335,8 @@ mod tests {
             name: "a ↔ b".to_string(),
             sets: vec![set],
             tree: None,
+            path: None,
+            source: None,
         });
         app.hide_unchanged();
         assert_eq!(
@@ -1098,6 +1345,172 @@ mod tests {
         );
         press(&mut app, "u");
         assert_eq!(app.view.len(), 4);
+    }
+
+    fn file_app(data: &[u8], tag: &str) -> (App, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("vcat-app-{tag}-{}.csv", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        let options = ReadOptions {
+            delimiter: None,
+            has_header: true,
+        };
+        let mut document = read_delimited("x.csv", data, &options).unwrap();
+        document.path = Some(path.clone());
+        (App::new(document), path)
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for _ in 0..40 {
+            app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        press(app, text);
+    }
+
+    #[test]
+    fn edit_prompt_starts_with_the_cell_and_records_the_change() {
+        let mut app = app();
+        press(&mut app, "le");
+        assert!(matches!(&app.mode, Mode::Prompt { input, .. } if input == "10"));
+        type_text(&mut app, "15\n");
+        assert_eq!(app.current_cell(), "15");
+        assert_eq!(app.journal.len(), 1);
+        assert!(app.journal.is_edited(0, 1));
+        press(&mut app, "z");
+        assert_eq!(app.current_cell(), "10");
+        assert!(app.journal.is_empty());
+        press(&mut app, "z");
+        assert_eq!(app.message.as_deref(), Some("nothing to undo"));
+    }
+
+    #[test]
+    fn edit_can_empty_a_cell() {
+        let mut app = app();
+        press(&mut app, "e");
+        type_text(&mut app, "\n");
+        assert_eq!(app.current_cell(), "");
+        assert_eq!(app.journal.len(), 1);
+    }
+
+    #[test]
+    fn deleted_rows_leave_the_view_and_come_back_on_undo() {
+        let mut app = app();
+        press(&mut app, "jD");
+        assert_eq!(names(&app), ["Ana", "Caio", "Dani"]);
+        assert_eq!(app.current_row().unwrap().cell(0), "Caio");
+        press(&mut app, "z");
+        assert_eq!(names(&app), ["Ana", "Bia", "Caio", "Dani"]);
+        assert_eq!(app.current_row().unwrap().cell(0), "Bia");
+    }
+
+    #[test]
+    fn journal_lists_reverts_and_jumps() {
+        let mut app = app();
+        press(&mut app, "J");
+        assert!(matches!(app.mode, Mode::Normal));
+        press(&mut app, "lle");
+        type_text(&mut app, "LATE\n");
+        press(&mut app, "jjDJ");
+        assert!(matches!(app.mode, Mode::Journal { selected: 0 }));
+        press(&mut app, "jx");
+        assert_eq!(app.view.len(), 4);
+        assert!(matches!(app.mode, Mode::Journal { selected: 0 }));
+        press(&mut app, "0G");
+        press(&mut app, "\n");
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!((app.row, app.column), (0, 2));
+        press(&mut app, "Jx");
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.journal.is_empty());
+    }
+
+    #[test]
+    fn quit_asks_twice_with_unsaved_changes() {
+        let mut app = app();
+        press(&mut app, "Dq");
+        assert!(!app.should_quit);
+        assert!(app.message.is_some());
+        press(&mut app, "jq");
+        assert!(!app.should_quit);
+        press(&mut app, "q");
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn masked_columns_and_diffs_refuse_edits() {
+        let mut app = app();
+        press(&mut app, "me");
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.message.is_some());
+    }
+
+    #[test]
+    fn save_writes_the_file_and_clears_the_journal() {
+        let (mut app, path) = file_app(DATA, "save");
+        press(&mut app, "S");
+        assert_eq!(app.message.as_deref(), Some("nothing to save"));
+        press(&mut app, "le");
+        type_text(&mut app, "11\n");
+        press(&mut app, "GDSn\n");
+        assert_eq!(app.journal.len(), 2);
+        press(&mut app, "Sy\n");
+        assert!(app.journal.is_empty(), "{:?}", app.message);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "name,amount,status\nAna,11,PAID\nBia,9,OPEN\nCaio,1000,PAID\n"
+        );
+        assert_eq!(app.view.len(), 3);
+        press(&mut app, "gge");
+        type_text(&mut app, "12\n");
+        press(&mut app, "Sy\n");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("Ana,12,PAID")
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn save_needs_a_delimited_file_on_disk() {
+        let mut app = app();
+        press(&mut app, "DSy\n");
+        assert!(
+            app.message
+                .as_deref()
+                .unwrap()
+                .starts_with("only a delimited file")
+        );
+        assert_eq!(app.journal.len(), 1);
+    }
+
+    #[test]
+    fn journal_round_trips_through_a_file() {
+        let mut app = app();
+        press(&mut app, "le");
+        type_text(&mut app, "15\n");
+        press(&mut app, "GD");
+        let path = std::env::temp_dir().join(format!("vcat-journal-{}.csv", std::process::id()));
+        app.write_journal(path.to_str().unwrap()).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            String::from_utf8(written.clone()).unwrap(),
+            "action,line,column,before,after\nedit,2,amount,10,15\ndelete,5,,,\n"
+        );
+
+        let options = ReadOptions {
+            delimiter: Some(b','),
+            has_header: true,
+        };
+        let entries = read_delimited("j.csv", &written, &options).unwrap();
+        let mut fresh = super::tests::app();
+        assert_eq!(fresh.apply_journal(&entries.sets[0]).unwrap(), 2);
+        assert_eq!(output(&fresh), output(&app));
+
+        let mut stale = super::tests::app();
+        press(&mut stale, "le");
+        type_text(&mut stale, "99\n");
+        assert!(stale.apply_journal(&entries.sets[0]).is_err());
     }
 
     #[test]

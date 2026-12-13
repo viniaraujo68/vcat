@@ -1,12 +1,15 @@
 use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use calamine::{Data, Reader};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use serde_json::Value;
 
-use crate::document::{Column, Document, Origin, RecordSet, Row};
+use crate::document::{Column, DelimitedSource, Document, Origin, RecordSet, Row};
+use crate::journal::Journal;
 use crate::mask::mask;
 use crate::tree::Tree;
 use crate::value::{Decimal, Kind, infer_kind};
@@ -63,6 +66,8 @@ fn json_document(name: &str, value: Value, lines: Option<Vec<u64>>) -> Document 
         name: name.to_string(),
         sets,
         tree: Some(tree),
+        path: None,
+        source: None,
     }
 }
 
@@ -120,6 +125,8 @@ fn read_parquet(name: &str, bytes: &[u8]) -> Result<Document> {
         name: name.to_string(),
         sets: vec![set],
         tree: None,
+        path: None,
+        source: None,
     })
 }
 
@@ -168,6 +175,8 @@ fn read_workbook(name: &str, bytes: &[u8], options: &ReadOptions) -> Result<Docu
         name: name.to_string(),
         sets,
         tree: None,
+        path: None,
+        source: None,
     })
 }
 
@@ -231,6 +240,8 @@ pub fn read_delimited(name: &str, bytes: &[u8], options: &ReadOptions) -> Result
     let mut rows: Vec<Row> = Vec::new();
     let mut record = csv::StringRecord::new();
     let mut width = 0usize;
+    let mut line = 1u64;
+    let mut counted = 0usize;
 
     loop {
         let more = reader
@@ -245,11 +256,20 @@ pub fn read_delimited(name: &str, bytes: &[u8], options: &ReadOptions) -> Result
             continue;
         }
         let position = record.position().expect("parsed record has a position");
+        let reported = position.byte() as usize;
+        let line_breaks =
+            text[reported..].len() - text[reported..].trim_start_matches(['\r', '\n']).len();
+        let start = reported + line_breaks;
+        line += text[counted..start].matches('\n').count() as u64;
+        counted = start;
         let origin = Origin {
-            line: position.line(),
-            byte_start: position.byte(),
-            byte_end: reader.position().byte(),
+            line,
+            byte_start: start as u64,
+            byte_end: text.len() as u64,
         };
+        if let Some(previous) = rows.last_mut() {
+            previous.origin.byte_end = origin.byte_start;
+        }
         rows.push(Row::new(record.iter(), origin));
     }
 
@@ -269,11 +289,97 @@ pub fn read_delimited(name: &str, bytes: &[u8], options: &ReadOptions) -> Result
             marks: Vec::new(),
         }],
         tree: None,
+        path: None,
+        source: Some(DelimitedSource {
+            delimiter,
+            has_header: options.has_header,
+            latin1: std::str::from_utf8(strip_bom(bytes)).is_err(),
+            bom: bytes.starts_with(BOM),
+            fingerprint: fingerprint(&text),
+        }),
     })
 }
 
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(BOM).unwrap_or(bytes)
+}
+
+fn fingerprint(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn save_delimited(
+    path: &Path,
+    source: &DelimitedSource,
+    set: &RecordSet,
+    journal: &Journal,
+) -> Result<()> {
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let text = decode(&bytes);
+    anyhow::ensure!(
+        fingerprint(&text) == source.fingerprint,
+        "{} changed on disk since it was opened; use w to write elsewhere",
+        path.display()
+    );
+
+    let edited = journal.edited_rows();
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (index, row) in set.rows.iter().enumerate() {
+        let start = row.origin.byte_start as usize;
+        let end = row.origin.byte_end as usize;
+        output.push_str(&text[cursor..start]);
+        cursor = end;
+        if journal.is_deleted(index as u32) {
+            continue;
+        }
+        let original = &text[start..end];
+        if !edited.contains(&(index as u32)) {
+            output.push_str(original);
+            continue;
+        }
+        let terminator = &original[original.trim_end_matches(['\r', '\n']).len()..];
+        let mut writer = csv::WriterBuilder::new()
+            .delimiter(source.delimiter)
+            .terminator(csv::Terminator::Any(b'\n'))
+            .from_writer(Vec::new());
+        writer.write_record(row.cells())?;
+        let record = String::from_utf8(writer.into_inner()?)?;
+        output.push_str(record.trim_end_matches('\n'));
+        output.push_str(terminator);
+    }
+    output.push_str(&text[cursor..]);
+
+    let mut encoded = if source.bom { BOM.to_vec() } else { Vec::new() };
+    if source.latin1 {
+        let (latin1, _, unmappable) = encoding_rs::WINDOWS_1252.encode(&output);
+        anyhow::ensure!(
+            !unmappable,
+            "a new value has characters the file's Windows-1252 encoding cannot hold"
+        );
+        encoded.extend_from_slice(&latin1);
+    } else {
+        encoded.extend_from_slice(output.as_bytes());
+    }
+
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".vcat-tmp");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, encoded)
+        .with_context(|| format!("cannot write {}", temporary.display()))?;
+    let permissions = std::fs::metadata(path)?.permissions();
+    std::fs::set_permissions(&temporary, permissions)?;
+    std::fs::rename(&temporary, path)
+        .with_context(|| format!("cannot replace {}", path.display()))?;
+    Ok(())
+}
+
 fn decode(bytes: &[u8]) -> Cow<'_, str> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let bytes = strip_bom(bytes);
     match std::str::from_utf8(bytes) {
         Ok(text) => Cow::Borrowed(text),
         Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0,
@@ -546,6 +652,101 @@ mod tests {
         assert_eq!(set.columns.len(), 2);
         assert_eq!(set.columns[1].name, "name");
         assert!(set.rows.is_empty());
+    }
+
+    fn saved(original: &[u8], change: impl Fn(&mut RecordSet, &mut Journal)) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!(
+            "vcat-save-{}-{:x}.csv",
+            std::process::id(),
+            fingerprint(&String::from_utf8_lossy(original))
+        ));
+        std::fs::write(&path, original).unwrap();
+        let mut document = read_delimited("x.csv", original, &AUTO).unwrap();
+        let mut journal = Journal::default();
+        change(&mut document.sets[0], &mut journal);
+        let source = document.source.unwrap();
+        save_delimited(&path, &source, &document.sets[0], &journal).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        written
+    }
+
+    #[test]
+    fn save_rewrites_only_the_changed_lines() {
+        let original = b"id;name;note\r\n1;\"Ana\";\"a;b\"\r\n\r\n2;Bia;x\r\n3;Caio;y";
+        let written = saved(original, |set, journal| {
+            journal.edit(set, 1, 1, "Bea; B");
+            journal.delete(2);
+        });
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "id;name;note\r\n1;\"Ana\";\"a;b\"\r\n\r\n2;\"Bea; B\";x\r\n"
+        );
+    }
+
+    #[test]
+    fn line_numbers_follow_the_file_with_any_line_ending() {
+        for data in [
+            &b"a,b\r\n1,2\r\n\r\n3,\"x\r\ny\"\r\n5,6\r\n"[..],
+            &b"a,b\n1,2\n\n3,\"x\ny\"\n5,6\n"[..],
+        ] {
+            let document = read_delimited("x.csv", data, &AUTO).unwrap();
+            let lines: Vec<u64> = document.sets[0]
+                .rows
+                .iter()
+                .map(|row| row.origin.line)
+                .collect();
+            assert_eq!(lines, [2, 4, 6]);
+        }
+    }
+
+    #[test]
+    fn save_keeps_a_last_line_without_terminator() {
+        let written = saved(b"a,b\n1,2\n3,4", |set, journal| {
+            journal.edit(set, 1, 1, "9");
+        });
+        assert_eq!(written, b"a,b\n1,2\n3,9");
+    }
+
+    #[test]
+    fn save_keeps_the_encoding_and_the_bom() {
+        let latin1 = saved(b"nome,v\nJo\xE3o,1\nBia,2\n", |set, journal| {
+            journal.edit(set, 1, 0, "Beatriz Conceição");
+        });
+        assert_eq!(latin1, b"nome,v\nJo\xE3o,1\nBeatriz Concei\xE7\xE3o,2\n");
+
+        let bom = saved(b"\xEF\xBB\xBFa\n1\n", |set, journal| {
+            journal.edit(set, 0, 0, "2");
+        });
+        assert_eq!(bom, b"\xEF\xBB\xBFa\n2\n");
+    }
+
+    #[test]
+    fn save_refuses_values_the_encoding_cannot_hold() {
+        let original = b"nome\nJo\xE3o\n";
+        let path = std::env::temp_dir().join(format!("vcat-save-bad-{}.csv", std::process::id()));
+        std::fs::write(&path, original).unwrap();
+        let mut document = read_delimited("x.csv", original, &AUTO).unwrap();
+        let mut journal = Journal::default();
+        journal.edit(&mut document.sets[0], 0, 0, "日本");
+        let source = document.source.unwrap();
+        let result = save_delimited(&path, &source, &document.sets[0], &journal);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn save_refuses_a_file_that_changed_on_disk() {
+        let original = b"a\n1\n";
+        let path = std::env::temp_dir().join(format!("vcat-save-stale-{}.csv", std::process::id()));
+        std::fs::write(&path, b"a\n1\n2\n").unwrap();
+        let mut document = read_delimited("x.csv", original, &AUTO).unwrap();
+        let mut journal = Journal::default();
+        journal.edit(&mut document.sets[0], 0, 0, "9");
+        let source = document.source.unwrap();
+        assert!(save_delimited(&path, &source, &document.sets[0], &journal).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -21,6 +21,29 @@ Number columns are read as `1.234,56` or `1,234.56`; the format is detected per 
 
 When standard output is piped, the interface draws on the terminal and the visible rows and columns are printed on quit.
 
+## Editing
+
+| Key | Action |
+| --- | --- |
+| `e` | edit the cell under the cursor |
+| `D` | delete the row |
+| `z` | undo the last change |
+| `J` | journal: every pending change against the file (`Enter` goes to it, `x` reverts it, `w` writes the journal) |
+| `S` | save the changes to the file |
+
+Nothing touches the file until `S`. The journal compares the table in memory with the file, so editing a cell twice is one entry and editing it back is none. Edited cells are underlined and the status bar counts the unsaved changes; `q` asks twice before discarding them.
+
+`S` works for delimited files opened from a path. It rewrites only the changed lines: every other byte stays as it was, including quoting, line endings, the encoding (UTF-8 or Windows-1252) and the BOM. It refuses to save when the file changed on disk after it was opened. Other formats are edited in memory and written out as CSV with `w`.
+
+A journal written with `w` is a CSV (`action,line,column,before,after`) that can be applied to the same file again:
+
+```bash
+vcat data.csv --apply journal.csv              # review, then S
+vcat data.csv --apply journal.csv --print > fixed.csv
+```
+
+It stops when a cell no longer holds the `before` value.
+
 ## Diff by key
 
 ```bash
@@ -115,5 +138,5 @@ Filters stack; the status bar lists them in order.
 1. Grid, CSV/TSV, record view, column filter, column profile, pipe mode (done)
 2. JSON and JSON Lines with the tree view, XLSX (read-only), Parquet (done)
 3. Diff by key, PII mask (done)
-4. Editing with a change journal
+4. Editing with a change journal (done)
 5. Fixed-width engine with TOML layouts loaded from `~/.config/vcat/layouts/`, CNAB validation

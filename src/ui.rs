@@ -8,6 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Mode, PromptKind, Screen};
 use crate::document::Status;
+use crate::journal::Action;
 use crate::profile::Profile;
 use crate::tree::{Content, TreeView};
 
@@ -52,6 +53,13 @@ const HELP: &[(&str, &str)] = &[
         "mask the column / mask every column that looks personal",
     ),
     ("w", "write visible rows to a file"),
+    ("e D", "edit the cell / delete the row"),
+    ("z", "undo the last change"),
+    (
+        "J",
+        "journal: every change against the file (x reverts one)",
+    ),
+    ("S", "save the changes to the file"),
     ("Tab", "next record set"),
     ("v / Esc", "JSON: back to the tree"),
     ("q", "quit (prints visible rows when stdout is piped)"),
@@ -123,6 +131,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             Screen::Tree => render_help(frame, grid_area, TREE_HELP),
         },
         Mode::Value => render_value(frame, grid_area, app),
+        Mode::Journal { selected } => render_journal(frame, grid_area, app, *selected),
         Mode::Normal | Mode::Prompt { .. } => {}
     }
 }
@@ -206,6 +215,9 @@ fn render_grid(buffer: &mut Buffer, area: Rect, app: &mut App) {
                     }
                 },
             };
+            if app.journal.is_edited(row_index, index) {
+                style = style.add_modifier(Modifier::UNDERLINED | Modifier::ITALIC);
+            }
             if on_cursor_row {
                 style = style.bg(CURSOR_ROW_BACKGROUND);
                 if index == app.column {
@@ -419,6 +431,12 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     if app.view.len() != set.rows.len() {
         spans.push(Span::raw(format!(" of {}", set.rows.len())));
     }
+    if !app.journal.is_empty() {
+        spans.push(Span::styled(
+            format!("  ✎ {} unsaved", app.journal.len()),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
     if !set.marks.is_empty() {
         let count = |status: Status| set.marks.iter().filter(|m| m.status == status).count();
         spans.push(Span::raw(format!(
@@ -469,6 +487,20 @@ fn render_hint(frame: &mut Frame, area: Rect, app: &App) {
                     Screen::Tree => "write the node as JSON to: ".to_string(),
                 },
                 PromptKind::Search => "search keys and values: ".to_string(),
+                PromptKind::Edit => format!(
+                    "edit {}: ",
+                    app.set()
+                        .columns
+                        .get(app.column)
+                        .map(|column| column.name.as_str())
+                        .unwrap_or("")
+                ),
+                PromptKind::Save => format!(
+                    "save {} changes to {}? y to confirm: ",
+                    app.journal.len(),
+                    app.document.name
+                ),
+                PromptKind::JournalExport => "write the journal to: ".to_string(),
             };
             let cursor_x = area.x + (label.width() + input.width()) as u16;
             frame.set_cursor_position((cursor_x.min(area.right().saturating_sub(1)), area.y));
@@ -711,6 +743,47 @@ fn render_columns(frame: &mut Frame, area: Rect, app: &App, input: &str, selecte
     }
 }
 
+fn render_journal(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
+    let set = app.set();
+    let entries = app.journal.entries(set);
+    let area = popup(area, 80, area.height);
+    let block = Block::bordered()
+        .title(format!(" journal · {} changes ", entries.len()))
+        .title_bottom(" Enter go to  x revert  w write  S (in the grid) saves ");
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    let visible = inner.height as usize;
+    let offset = (selected + 1).saturating_sub(visible);
+    let buffer = frame.buffer_mut();
+    for (line, entry) in entries.iter().skip(offset).take(visible).enumerate() {
+        let (text, color) = match &entry.action {
+            Action::Edit {
+                column,
+                before,
+                after,
+            } => (
+                format!(
+                    "line {}  {}  {} → {}",
+                    entry.line,
+                    set.columns[*column].name,
+                    app.shown(*column, before),
+                    app.shown(*column, after)
+                ),
+                column_color(*column),
+            ),
+            Action::Delete => (format!("line {}  deleted", entry.line), Color::Red),
+        };
+        let mut style = Style::new().fg(color);
+        if offset + line == selected {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        let y = inner.y + line as u16;
+        put(buffer, inner.x, y, inner.width, &text, false, style);
+    }
+}
+
 fn render_help(frame: &mut Frame, area: Rect, help: &[(&str, &str)]) {
     let area = popup(area, 70, help.len() as u16 + 2);
     let key_width = help.iter().map(|(keys, _)| keys.len()).max().unwrap_or(0);
@@ -932,6 +1005,8 @@ mod tests {
             name: "a ↔ b".to_string(),
             sets: vec![set],
             tree: None,
+            path: None,
+            source: None,
         });
         app.hide_unchanged();
         let lines = screen(&mut app, 70, 8);
@@ -939,6 +1014,31 @@ mod tests {
         assert_eq!(lines[2], " 3 changed      2  b → x");
         assert!(lines[6].contains("+2 -1 ~1"));
         assert!(lines[6].contains("› change !=same"));
+    }
+
+    #[test]
+    fn journal_view_and_status_show_pending_changes() {
+        let mut app = app(b"name,amount\nAna,10\nBia,9\n");
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Char('5'));
+        let prompt = screen(&mut app, 70, 10);
+        assert_eq!(prompt[9], "edit amount: 105");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('D'));
+        let lines = screen(&mut app, 70, 10);
+        assert_eq!(lines[1], " 2 Ana          105");
+        assert!(lines[8].contains("✎ 2 unsaved"));
+        press(&mut app, KeyCode::Char('J'));
+        let text = screen(&mut app, 70, 10).join("\n");
+        assert!(text.contains("journal · 2 changes"));
+        assert!(text.contains("line 2  amount  10 → 105"));
+        assert!(text.contains("line 3  deleted"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('S'));
+        let save = screen(&mut app, 70, 10);
+        assert_eq!(save[9], "save 2 changes to x.csv? y to confirm:");
     }
 
     #[test]

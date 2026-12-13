@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crate::tree::Tree;
 use crate::value::Kind;
 
@@ -5,6 +7,17 @@ pub struct Document {
     pub name: String,
     pub sets: Vec<RecordSet>,
     pub tree: Option<Tree>,
+    pub path: Option<PathBuf>,
+    pub source: Option<DelimitedSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DelimitedSource {
+    pub delimiter: u8,
+    pub has_header: bool,
+    pub latin1: bool,
+    pub bom: bool,
+    pub fingerprint: u64,
 }
 
 pub struct RecordSet {
@@ -72,6 +85,28 @@ impl Row {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn cells(&self) -> impl Iterator<Item = &str> {
+        (0..self.len()).map(|index| self.cell(index))
+    }
+
+    pub fn set_cell(&mut self, index: usize, value: &str) {
+        let width = self.len().max(index + 1);
+        let cells: Vec<String> = (0..width)
+            .map(|position| {
+                if position == index {
+                    value.to_string()
+                } else {
+                    self.cell(position).to_string()
+                }
+            })
+            .collect();
+        *self = Self::new(cells.iter().map(String::as_str), self.origin);
+    }
+
     pub fn cell(&self, index: usize) -> &str {
         let Some(&end) = self.ends.get(index) else {
             return "";
@@ -98,6 +133,16 @@ mod tests {
         assert_eq!(row.cell(1), "");
         assert_eq!(row.cell(2), "çé");
         assert_eq!(row.cell(3), "d");
+    }
+
+    #[test]
+    fn set_cell_replaces_and_pads() {
+        let mut row = Row::new(["a", "b"], ORIGIN);
+        row.set_cell(0, "long");
+        assert_eq!(row.cells().collect::<Vec<_>>(), ["long", "b"]);
+        row.set_cell(3, "d");
+        assert_eq!(row.cells().collect::<Vec<_>>(), ["long", "b", "", "d"]);
+        assert_eq!(row.origin, ORIGIN);
     }
 
     #[test]

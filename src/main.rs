@@ -2,6 +2,7 @@ mod app;
 mod diff;
 mod document;
 mod filter;
+mod journal;
 mod mask;
 mod profile;
 mod reader;
@@ -25,7 +26,7 @@ use ratatui::backend::CrosstermBackend;
 use crate::app::{App, Screen};
 use crate::diff::diff_sets;
 use crate::document::Document;
-use crate::reader::{ReadOptions, read_document};
+use crate::reader::{ReadOptions, read_delimited, read_document};
 
 /// Terminal viewer for tabular files.
 #[derive(Parser)]
@@ -54,6 +55,10 @@ struct Arguments {
     #[arg(long, value_name = "COLUMNS")]
     mask: Option<String>,
 
+    /// Apply a journal written from the journal view (J, then w) to the file
+    #[arg(long, value_name = "JOURNAL", conflicts_with = "diff")]
+    apply: Option<PathBuf>,
+
     /// Write the result to standard output without opening the interface
     #[arg(long)]
     print: bool,
@@ -69,8 +74,13 @@ fn main() -> Result<()> {
             .transpose()?,
         has_header: !arguments.no_header,
     };
+    let source_path = arguments
+        .path
+        .clone()
+        .filter(|path| path.as_os_str() != "-");
     let (name, bytes) = read_input(arguments.path)?;
     let mut document = read_document(&name, &bytes, &options)?;
+    document.path = source_path;
     drop(bytes);
     if let Some(other) = arguments.diff {
         let (other_name, other_bytes) = read_input(Some(other))?;
@@ -83,6 +93,9 @@ fn main() -> Result<()> {
     if let Some(request) = &arguments.mask {
         anyhow::ensure!(app.screen == Screen::Grid, "--mask needs a table");
         app.request_mask(request);
+    }
+    if let Some(journal) = arguments.apply {
+        apply_journal(&mut app, journal)?;
     }
     if arguments.print {
         return app.write_output(io::stdout().lock());
@@ -106,7 +119,24 @@ fn diff_documents(left: Document, right: Document, key: Option<&str>) -> Result<
         name: format!("{} ↔ {}", left.name, right.name),
         sets: vec![diff_sets(left_set, right_set, &keys)?],
         tree: None,
+        path: None,
+        source: None,
     })
+}
+
+fn apply_journal(app: &mut App, path: PathBuf) -> Result<()> {
+    anyhow::ensure!(app.screen == Screen::Grid, "--apply needs a table");
+    let (name, bytes) = read_input(Some(path))?;
+    let options = ReadOptions {
+        delimiter: Some(b','),
+        has_header: true,
+    };
+    let journal = read_delimited(&name, &bytes, &options)?;
+    let applied = app
+        .apply_journal(&journal.sets[0])
+        .with_context(|| format!("cannot apply {name}"))?;
+    app.message = Some(format!("applied {applied} changes from {name}; S saves"));
+    Ok(())
 }
 
 fn parse_delimiter(raw: &str) -> Result<u8> {
