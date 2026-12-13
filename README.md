@@ -1,0 +1,84 @@
+# vcat
+
+Terminal viewer for CSV and JSON: rainbow columns, per-column filters, record view, column profile and a foldable JSON tree.
+
+```bash
+cargo install --path .
+
+vcat file.csv
+vcat file.txt -d tab
+vcat file.json
+vcat file.jsonl
+cat file.csv | vcat
+vcat file.csv > filtered.csv
+```
+
+The delimiter (`,` `;` tab `|`) is detected. Files that are not UTF-8 are read as Windows-1252.
+
+Number columns are read as `1.234,56` or `1,234.56`; the format is detected per column from its values, and `t` switches it. A column with only ambiguous values such as `1.000` is read as `1.234,56` (one thousand). Dates are `2026-12-10` or `10/12/2026`.
+
+When standard output is piped, the interface draws on the terminal and the visible rows and columns are printed on quit.
+
+## JSON
+
+`.json`, `.jsonl` and `.ndjson` files are read as JSON; other input is read as JSON when it parses as such.
+
+- A list of objects (and every JSON Lines file) opens in the grid. Nested objects become path columns (`customer.name`); nested lists stay as JSON text in the cell, and the record view formats them.
+- Anything else opens in the tree. `Enter` on a list of objects opens it as a table, and `v` or `Esc` goes back to the tree.
+- A table made from JSON is written as CSV. In the tree, `w` and the pipe write the node under the cursor as JSON.
+
+| Tree key | Action |
+| --- | --- |
+| `j k`, arrows, `g` `G`, `PgUp` `PgDn` | move |
+| `l` | open the node, then step into it |
+| `h` | close the node, then go to its parent |
+| `e` `E` | open everything under the cursor / close everything |
+| `Enter` | list of objects: open as table; other node: open or show the whole value |
+| `v` | back to the open table |
+| `/` | keep the nodes whose key or value contains the text, with their parents |
+| `u`, `Esc` | clear the search |
+| `y` `Y` | copy the jq path (`.orders[0].customer.name`) / the value, through the terminal (OSC 52) |
+| `w` | write the node under the cursor as JSON to a file |
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `h j k l`, arrows | move |
+| `g` `G` | first / last row |
+| `0` `$` | first / last column |
+| `c` | jump to a column by name (fuzzy); a hidden column comes back |
+| `H` `L` | move the column left / right |
+| `-` `+` | hide the column / show all in file order |
+| `f` | freeze columns up to the cursor; again to release |
+| `t` | column type: number `1.234,56`, number `1,234.56`, date, text |
+| `PgUp` `PgDn`, `Ctrl-u` `Ctrl-d` | page / half page |
+| `Enter` | record view: one field per line (`j k` field, `h l` row) |
+| `/` | filter the column under the cursor |
+| `=` `!` | keep / exclude rows with the cell value |
+| `u` `U` | undo last filter / clear filters |
+| `s` | sort the column: ascending, descending, off |
+| `p` | column profile; `Enter` filters by the selected value |
+| `w` | write the visible rows and columns to a file |
+| `?` | help |
+| `q` | quit |
+
+## Filter expressions
+
+| Expression | Keeps rows where the cell |
+| --- | --- |
+| `silva` | contains the text, ignoring case |
+| `=PAID` / `!=PAID` | equals / differs from the value |
+| `=` / `!=` | is empty / is not empty |
+| `>1000` `>=` `<` `<=` | compares as number, date or text |
+| `~^\d{3}$` | matches the regex |
+
+Filters stack; the status bar lists them in order.
+
+## Roadmap
+
+1. Grid, CSV/TSV, record view, column filter, column profile, pipe mode (done)
+2. JSON and JSON Lines with the tree view (done), XLSX (read-only), Parquet
+3. Diff by key, PII mask
+4. Editing with a change journal
+5. Fixed-width engine with TOML layouts loaded from `~/.config/vcat/layouts/`, CNAB validation
