@@ -172,6 +172,8 @@ Both are written as CSV.
 
 ## Keys
 
+Inside vcat, `?` shows every key, the filter expressions and the command line examples, and the bottom line always lists the keys of the current view. `vcat --manual` prints the same manual.
+
 | Key | Action |
 | --- | --- |
 | `h j k l`, arrows | move |

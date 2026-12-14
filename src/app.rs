@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::document::{Document, RecordSet, Row};
 use crate::filter::Filter;
 use crate::journal::{Action, Journal};
+use crate::manual;
 use crate::mask::{looks_sensitive, mask};
 use crate::profile::Profile;
 use crate::reader::{ReadOptions, read_delimited, save_delimited, write_delimited};
@@ -27,7 +28,7 @@ pub enum Mode {
     Columns { input: String, selected: usize },
     Journal { selected: usize },
     Value,
-    Help,
+    Help { offset: usize },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -461,7 +462,8 @@ impl App {
             Mode::Prompt { .. } => self.handle_prompt_key(key),
             Mode::Columns { .. } => self.handle_columns_key(key),
             Mode::Journal { .. } => self.handle_journal_key(key),
-            Mode::Value | Mode::Help => self.mode = Mode::Normal,
+            Mode::Help { .. } => self.handle_help_key(key),
+            Mode::Value => self.mode = Mode::Normal,
         }
     }
 
@@ -521,7 +523,7 @@ impl App {
             KeyCode::Char('/') => self.open_prompt(PromptKind::Search),
             KeyCode::Char('u') | KeyCode::Char('U') | KeyCode::Esc => view.set_search(""),
             KeyCode::Char('w') => self.open_prompt(PromptKind::Export),
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => self.mode = Mode::Help { offset: 0 },
             _ => {}
         }
     }
@@ -616,10 +618,35 @@ impl App {
                     self.open_set(next);
                 }
             }
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => self.mode = Mode::Help { offset: 0 },
             KeyCode::Char('v') | KeyCode::Esc if self.tree.is_some() => self.screen = Screen::Tree,
             _ => {}
         }
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent) {
+        let last = manual::in_app(self.screen)
+            .map(|section| section.entries.len() + 2)
+            .sum::<usize>()
+            .saturating_sub(self.page_height);
+        let page = self.page_height.max(1);
+        let Mode::Help { offset } = &mut self.mode else {
+            return;
+        };
+        let current = (*offset).min(last);
+        *offset = match key.code {
+            KeyCode::Down | KeyCode::Char('j') => current + 1,
+            KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => current + page,
+            KeyCode::PageUp => current.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => last,
+            _ => {
+                self.mode = Mode::Normal;
+                return;
+            }
+        }
+        .min(last);
     }
 
     fn handle_record_key(&mut self, key: KeyEvent) {

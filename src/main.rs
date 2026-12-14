@@ -4,6 +4,7 @@ mod document;
 mod filter;
 mod journal;
 mod layout;
+mod manual;
 mod mask;
 mod profile;
 mod reader;
@@ -32,7 +33,10 @@ use crate::reader::{ReadOptions, read_delimited, read_document, write_delimited}
 
 /// Terminal viewer for tabular files.
 #[derive(Parser)]
-#[command(version)]
+#[command(
+    version,
+    after_help = "Inside vcat, ? shows every key. `vcat --manual` prints the whole manual."
+)]
 struct Arguments {
     /// File to open; reads standard input when omitted or "-"
     path: Option<PathBuf>,
@@ -56,6 +60,10 @@ struct Arguments {
     /// Record set to open: a sheet, a CNAB record or "issues", by name or position
     #[arg(long, value_name = "NAME")]
     set: Option<String>,
+
+    /// Print the manual: command line examples, every key and the filter expressions
+    #[arg(long)]
+    manual: bool,
 
     /// Validate a fixed-width file: print its issues and exit with 1 when there are any
     #[arg(long, conflicts_with_all = ["diff", "apply", "print"])]
@@ -84,6 +92,10 @@ struct Arguments {
 
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
+    if arguments.manual {
+        print!("{}", manual::text());
+        return Ok(());
+    }
     if arguments.list_layouts {
         return list_layouts();
     }

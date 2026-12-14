@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{App, Mode, PromptKind, Screen};
 use crate::document::Status;
 use crate::journal::Action;
+use crate::manual;
 use crate::profile::Profile;
 use crate::tree::{Content, TreeView};
 
@@ -26,70 +27,11 @@ const COLUMN_GAP: u16 = 2;
 const FROZEN_DIVIDER_WIDTH: u16 = 1;
 const CURSOR_ROW_BACKGROUND: Color = Color::Indexed(236);
 const RECORD_NAME_WIDTH: usize = 32;
-const HELP: &[(&str, &str)] = &[
-    ("h j k l / arrows", "move"),
-    ("g G / Home End", "first / last row"),
-    ("0 $", "first / last column"),
-    ("c", "jump to a column by name (fuzzy)"),
-    ("H L", "move the column left / right"),
-    ("- +", "hide the column / show all in file order"),
-    ("f", "freeze columns up to the cursor (again to release)"),
-    (
-        "t",
-        "column type: number 1.234,56, number 1,234.56, date, text",
-    ),
-    ("PgUp PgDn, Ctrl-u Ctrl-d", "page / half page"),
-    ("Enter", "record view (j k field, h l row)"),
-    (
-        "/",
-        "filter column: text, =v, !=v, >n, >=n, <n, <=n, ~regex",
-    ),
-    ("= !", "keep / exclude rows with the cell value"),
-    ("u U", "undo last filter / clear filters"),
-    ("s", "sort column: ascending, descending, off"),
-    ("p", "column profile (Enter filters by value)"),
-    (
-        "m M",
-        "mask the column / mask every column that looks personal",
-    ),
-    ("w", "write visible rows to a file"),
-    ("e D", "edit the cell / delete the row"),
-    ("z", "undo the last change"),
-    (
-        "J",
-        "journal: every change against the file (x reverts one)",
-    ),
-    ("S", "save the changes to the file"),
-    ("Tab", "next record set"),
-    ("v / Esc", "JSON: back to the tree"),
-    ("q", "quit (prints visible rows when stdout is piped)"),
-];
-
-const TREE_HELP: &[(&str, &str)] = &[
-    ("j k / arrows", "move"),
-    ("g G / Home End", "first / last node"),
-    ("PgUp PgDn, Ctrl-u Ctrl-d", "page / half page"),
-    ("l", "open the node, then step into it"),
-    ("h", "close the node, then go to its parent"),
-    ("e E", "open everything under the cursor / close everything"),
-    (
-        "Enter",
-        "list of objects: open as table; other node: open or show the value",
-    ),
-    ("v", "back to the open table"),
-    ("/", "keep nodes whose key or value contains the text"),
-    ("u / Esc", "clear the search"),
-    ("y Y", "copy the jq path / the value"),
-    ("w", "write the node under the cursor as JSON to a file"),
-    (
-        "q",
-        "quit (prints the node under the cursor when stdout is piped)",
-    ),
-];
 const TREE_INDENT: u16 = 2;
-const TREE_HINT: &str = "h l fold  Enter open  / search  y copy path  v table  ? help  q quit";
+const TREE_HINT: &str = "? help  h l fold  Enter open  / search  y copy path  v table  q quit";
 const GRID_HINT: &str =
-    "/ filter  = ! by cell  s sort  p profile  c column  Enter record  ? help  q quit";
+    "? help  / filter  = ! by cell  s sort  p profile  c column  e edit  Enter record  q quit";
+const FILTER_SYNTAX: &str = "   text  =value  !=value  >n  >=n  <n  <=n  ~regex  = empty";
 
 pub fn column_color(index: usize) -> Color {
     RAINBOW[index % RAINBOW.len()]
@@ -126,10 +68,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Columns { input, selected } => {
             render_columns(frame, grid_area, app, input, *selected)
         }
-        Mode::Help => match app.screen {
-            Screen::Grid => render_help(frame, grid_area, HELP),
-            Screen::Tree => render_help(frame, grid_area, TREE_HELP),
-        },
+        Mode::Help { offset } => render_help(frame, grid_area, app.screen, *offset),
         Mode::Value => render_value(frame, grid_area, app),
         Mode::Journal { selected } => render_journal(frame, grid_area, app, *selected),
         Mode::Normal | Mode::Prompt { .. } => {}
@@ -504,24 +443,51 @@ fn render_hint(frame: &mut Frame, area: Rect, app: &App) {
             };
             let cursor_x = area.x + (label.width() + input.width()) as u16;
             frame.set_cursor_position((cursor_x.min(area.right().saturating_sub(1)), area.y));
+            let syntax = match kind {
+                PromptKind::Filter => FILTER_SYNTAX,
+                _ => "",
+            };
             Line::from(vec![
                 Span::styled(label, Style::new().add_modifier(Modifier::BOLD)),
                 Span::raw(input.clone()),
+                Span::styled(syntax, Style::new().fg(Color::DarkGray)),
             ])
         }
         _ => match &app.message {
             Some(message) => Line::styled(message.clone(), Style::new().fg(Color::Yellow)),
-            None => Line::styled(
-                match (app.screen, app.tree.is_some()) {
-                    (Screen::Tree, _) => TREE_HINT.to_string(),
-                    (Screen::Grid, true) => format!("v tree  {GRID_HINT}"),
-                    (Screen::Grid, false) => GRID_HINT.to_string(),
-                },
-                Style::new().fg(Color::DarkGray),
-            ),
+            None => Line::styled(mode_hint(app), Style::new().fg(Color::DarkGray)),
         },
     };
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn mode_hint(app: &App) -> String {
+    match &app.mode {
+        Mode::Record => "j k field  h l row  q back".to_string(),
+        Mode::Profile { .. } => "j k value  Enter keep  ! exclude  q back".to_string(),
+        Mode::Columns { .. } => "type to search  ↑ ↓ choose  Enter go  Esc cancel".to_string(),
+        Mode::Journal { .. } => {
+            "j k change  Enter go to it  x revert  w write the journal  q back".to_string()
+        }
+        Mode::Value => "any key closes".to_string(),
+        Mode::Help { .. } => "j k scroll  PgUp PgDn page  q close".to_string(),
+        Mode::Normal | Mode::Prompt { .. } => match app.screen {
+            Screen::Tree => TREE_HINT.to_string(),
+            Screen::Grid => {
+                let mut hint = String::new();
+                if !app.journal.is_empty() {
+                    hint.push_str("S save  J journal  z undo  ");
+                }
+                if app.document.sets.len() > 1 {
+                    hint.push_str("Tab next set  ");
+                }
+                if app.tree.is_some() {
+                    hint.push_str("v tree  ");
+                }
+                hint + GRID_HINT
+            }
+        },
+    }
 }
 
 fn popup(area: Rect, width_percent: u16, height: u16) -> Rect {
@@ -784,24 +750,33 @@ fn render_journal(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
     }
 }
 
-fn render_help(frame: &mut Frame, area: Rect, help: &[(&str, &str)]) {
-    let area = popup(area, 70, help.len() as u16 + 2);
-    let key_width = help.iter().map(|(keys, _)| keys.len()).max().unwrap_or(0);
-    let lines: Vec<Line> = help
-        .iter()
-        .map(|(keys, action)| {
-            Line::from(vec![
+fn render_help(frame: &mut Frame, area: Rect, screen: Screen, offset: usize) {
+    let mut lines: Vec<Line> = Vec::new();
+    for section in manual::in_app(screen) {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(Line::styled(
+            format!(" {}", section.title),
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+        for (keys, action) in section.lines() {
+            lines.push(Line::from(vec![
                 Span::styled(
-                    format!(" {keys:key_width$}  "),
+                    format!("   {keys}"),
                     Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(*action),
-            ])
-        })
-        .collect();
+                Span::raw(action),
+            ]));
+        }
+    }
+    let area = popup(area, 100, lines.len() as u16 + 2);
+    let visible = area.height.saturating_sub(2) as usize;
+    let offset = offset.min(lines.len().saturating_sub(visible));
     frame.render_widget(Clear, area);
     Paragraph::new(lines)
-        .block(Block::bordered().title(" keys "))
+        .scroll((offset as u16, 0))
+        .block(Block::bordered().title(" help: j k scroll, q close "))
         .render(area, frame.buffer_mut());
 }
 
@@ -924,7 +899,7 @@ mod tests {
         assert_eq!(lines[7], "         x         null");
         assert_eq!(lines[8], "   ▸ rows      [1]  Enter: table");
         assert!(lines[10].contains("node 3/8  (object)"));
-        assert!(lines[11].starts_with("h l fold"));
+        assert!(lines[11].starts_with("? help  h l fold"));
     }
 
     #[test]
@@ -971,7 +946,7 @@ mod tests {
         assert_eq!(lines[0], "     id  tags");
         assert_eq!(lines[1], " 1    7  [\"a\",\"b\"]");
         assert!(lines[14].contains("[.] row 1/1"));
-        assert!(lines[15].starts_with("v tree  / filter"));
+        assert!(lines[15].starts_with("v tree  ? help  / filter"));
         press(&mut app, KeyCode::Char('l'));
         press(&mut app, KeyCode::Enter);
         let text = screen(&mut app, 60, 16).join("\n");
@@ -1044,6 +1019,44 @@ mod tests {
         press(&mut app, KeyCode::Char('S'));
         let save = screen(&mut app, 70, 10);
         assert_eq!(save[9], "save 2 changes to x.csv? y to confirm:");
+    }
+
+    #[test]
+    fn help_lists_sections_and_scrolls() {
+        let mut app = app(b"a,b\n1,2\n");
+        screen(&mut app, 100, 14);
+        press(&mut app, KeyCode::Char('?'));
+        let lines = screen(&mut app, 100, 14);
+        assert!(lines[0].contains("help: j k scroll, q close"));
+        assert!(lines[1].contains("Move"));
+        assert!(lines[2].contains("h j k l, arrows"));
+        assert_eq!(lines[13], "j k scroll  PgUp PgDn page  q close");
+
+        press(&mut app, KeyCode::Char('G'));
+        let lines = screen(&mut app, 100, 14);
+        assert!(lines[10].contains("~/.config/vcat/layouts"));
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('j'));
+        assert!(screen(&mut app, 100, 14)[1].contains("h j k l, arrows"));
+
+        press(&mut app, KeyCode::Char('q'));
+        assert!(screen(&mut app, 100, 14)[13].starts_with("? help  / filter"));
+    }
+
+    #[test]
+    fn hint_follows_the_mode_and_the_pending_changes() {
+        let mut app = app(b"a,b\n1,2\n");
+        press(&mut app, KeyCode::Char('/'));
+        assert_eq!(
+            screen(&mut app, 100, 6)[5],
+            "filter a:    text  =value  !=value  >n  >=n  <n  <=n  ~regex  = empty",
+        );
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(screen(&mut app, 100, 6)[5], "j k field  h l row  q back");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('D'));
+        assert!(screen(&mut app, 100, 6)[5].starts_with("S save  J journal  z undo  ? help"));
     }
 
     #[test]
